@@ -1,0 +1,25 @@
+---
+title: "Live example: moving the threshold"
+description: "Python running in the browser with quarto-live."
+jupyter: python3
+pyodide:
+  packages: [numpy]
+---
+
+This page uses [quarto-live](https://r-wasm.github.io/quarto-live/): the code
+below runs in the reader's browser, so they can edit it and re-run it. Use it
+only where live recomputation adds something a Plotly figure cannot.
+
+```{pyodide}
+import numpy as np
+
+rng = np.random.default_rng(0)
+scores = np.concatenate([rng.normal(-1, 1, 500), rng.normal(1, 1, 500)])
+labels = np.repeat([0, 1], 500)
+
+threshold = 0.0  # try changing this
+predicted = scores > threshold
+tpr = (predicted & (labels == 1)).sum() / (labels == 1).sum()
+fpr = (predicted & (labels == 0)).sum() / (labels == 0).sum()
+print(f"threshold={threshold:+.1f}  TPR={tpr:.2f}  FPR={fpr:.2f}")
+```

@@ -1,0 +1,21 @@
+---
+title: "Logistic regression"
+description: "Slide deck drawn from the logistic regression notebook."
+---
+
+## The model
+
+$$
+P(y = 1 \mid x) = \sigma(w^\top x + b)
+$$
+
+- The linear score $w^\top x + b$ is the log-odds
+- The decision boundary is the hyperplane $w^\top x + b = 0$
+
+## The sigmoid
+
+{{< embed ../notebooks/01-logistic-regression.qmd#fig-sigmoid >}}
+
+## A linear decision boundary
+
+{{< embed ../notebooks/01-logistic-regression.qmd#fig-boundary >}}

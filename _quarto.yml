@@ -1,0 +1,31 @@
+project:
+  type: website
+  output-dir: _site
+  render:
+    - "*.qmd"
+    - "notebooks/"
+    - "live/"
+    - "slides/"
+
+website:
+  title: "Binary classifiers"
+  navbar:
+    left:
+      - text: Notebooks
+        href: index.qmd
+
+execute:
+  freeze: auto   # re-run a notebook only when its source changes
+  # A fresh kernel per render. A reused kernel keeps the previous render's
+  # environment, which breaks the format detection in classifiers.plotting.
+  daemon: false
+  echo: true
+  warning: false
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-fold: true
+    code-tools: true
+    html-math-method: katex

@@ -1,0 +1,64 @@
+---
+title: "Logistic regression"
+description: "The sigmoid, the log-odds and a linear decision boundary."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+```{python}
+#| label: setup
+#| include: false
+import numpy as np
+import plotly.graph_objects as go
+from sklearn.linear_model import LogisticRegression
+
+from classifiers import show, two_gaussians
+```
+
+## The model
+
+Logistic regression models the probability of the positive class as a sigmoid
+of a linear score:
+
+$$
+P(y = 1 \mid x) = \sigma(w^\top x + b), \qquad \sigma(z) = \frac{1}{1 + e^{-z}}
+$$
+
+The score $w^\top x + b$ is the log-odds, so the decision boundary
+$P(y = 1 \mid x) = \tfrac12$ is the hyperplane $w^\top x + b = 0$.
+
+```{python}
+#| label: fig-sigmoid
+#| fig-cap: "The sigmoid maps a real-valued score to a probability."
+z = np.linspace(-8, 8, 200)
+fig = go.Figure(go.Scatter(x=z, y=1 / (1 + np.exp(-z)), mode="lines"))
+fig.update_layout(xaxis_title="score z", yaxis_title="σ(z)")
+show(fig)
+```
+
+## Fitting two Gaussian blobs
+
+```{python}
+#| label: fit
+data = two_gaussians(n=200, separation=2.5)
+X, y = data[["x1", "x2"]].to_numpy(), data["y"].to_numpy()
+model = LogisticRegression().fit(X, y)
+(w1, w2), b = model.coef_[0], model.intercept_[0]
+```
+
+```{python}
+#| label: fig-boundary
+#| fig-cap: "Fitted decision boundary on two Gaussian classes."
+x1 = np.array([X[:, 0].min(), X[:, 0].max()])
+fig = go.Figure()
+for label, name in [(0, "negative"), (1, "positive")]:
+    pts = X[y == label]
+    fig.add_scatter(x=pts[:, 0], y=pts[:, 1], mode="markers", name=name, opacity=0.7)
+fig.add_scatter(x=x1, y=-(w1 * x1 + b) / w2, mode="lines", name="boundary",
+                line=dict(color="black", dash="dash"))
+fig.update_layout(xaxis_title="x₁", yaxis_title="x₂",
+                  yaxis_range=[X[:, 1].min() - 0.5, X[:, 1].max() + 0.5])
+show(fig)
+```
+
+The fitted model reaches a training accuracy of
+`{python} f"{model.score(X, y):.1%}"`.

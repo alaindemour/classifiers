@@ -1,0 +1,38 @@
+---
+title: "Binary classifiers"
+listing:
+  - id: notebooks
+    contents: notebooks
+    type: table
+    fields: [title, description]
+    sort: "filename"
+  - id: live
+    contents: live
+    type: table
+    fields: [title, description]
+    sort: "filename"
+  - id: slides
+    contents: slides
+    type: table
+    fields: [title, description]
+    sort: "filename"
+toc: false
+---
+
+Notebooks exploring the math and machine learning of binary classifiers.
+Each notebook is the single source for its web page, PDF and slide deck.
+
+## Notebooks
+
+::: {#notebooks}
+:::
+
+## Live pages
+
+::: {#live}
+:::
+
+## Slides
+
+::: {#slides}
+:::

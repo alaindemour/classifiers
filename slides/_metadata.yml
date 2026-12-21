@@ -1,0 +1,9 @@
+# Decks hold no computation of their own: they embed labelled cells
+# from ../notebooks with the embed shortcode.
+format:
+  revealjs:
+    theme: simple
+    slide-number: true
+    echo: false
+    html-math-method: katex
+    embed-resources: false

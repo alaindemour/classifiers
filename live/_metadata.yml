@@ -1,0 +1,3 @@
+# Pages here run Python in the reader's browser (quarto-live + Pyodide).
+# They are HTML only: there is no PDF or slide version.
+format: live-html

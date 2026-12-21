@@ -1,0 +1,7 @@
+# Every notebook renders as a full interactive page and a static PDF.
+format:
+  html: default
+  typst:
+    toc: false
+    echo: false
+    papersize: a4
