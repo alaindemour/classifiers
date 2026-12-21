@@ -1,0 +1,196 @@
+---
+title: "Calibration"
+description: "Ranking suspicious episodes versus emitting probabilities you can act on."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+## Ranking versus calibrated probabilities
+
+The running example is an account takeover (ATO) model. An ATO happens when
+someone other than the account owner gets into the account, typically with
+stolen credentials, and uses it. The model watches an episode of activity in
+the app or website (logging in, browsing, changing contact details, adding a
+payee, sending money) and, at a given point in that episode, returns a score
+between 0 and 1 answering: does what we have seen so far look like a takeover?
+
+There are two quite different things we can ask of that score.
+
+**Ranking.** The score only has to put episodes in the right order: takeovers
+should score higher than episodes driven by the genuine customer. The values
+themselves carry no meaning. A score of 0.8 says "more suspicious than a 0.6",
+and nothing more.
+
+**Calibration.** The score is a probability we can take literally. Among all
+episodes scored 0.02, about 2% turn out to be takeovers; among those scored
+0.3, about 30% do. Formally, a model with score $s(x)$ is calibrated when
+
+$$
+P\bigl(y = 1 \mid s(x) = p\bigr) = p \qquad \text{for every } p \in [0, 1].
+$$
+
+The two properties are independent. Ranking quality is what metrics such as
+ROC AUC measure, and it is unchanged by any transformation of the scores that
+preserves their order. Calibration is exactly the part such a transformation
+can destroy or repair.
+
+### Same ranking, different probabilities
+
+Two models score the same five episodes:
+
+| Episode | Model A | Model B |
+|:-------:|--------:|--------:|
+| E1      |    0.92 |   0.400 |
+| E2      |    0.85 |   0.120 |
+| E3      |    0.60 |   0.030 |
+| E4      |    0.30 |   0.008 |
+| E5      |    0.10 |   0.002 |
+
+Both models order the episodes identically, so they have the same AUC and
+would put the same episodes at the top of any list. Yet they disagree by a
+factor of twenty on how likely E3 is to be a takeover. Nothing in the ranking
+tells us which one to believe. Only comparing scores with observed takeover
+rates does: if about 3% of episodes that look like E3 are takeovers, Model B is
+calibrated and Model A is not, even though A is every bit as good a ranker.
+
+### When ranking is enough
+
+When an episode looks suspicious, the bank interrupts it and asks the customer
+to call, so that an agent can verify who they are. The call centre can absorb
+about 500 of these verification calls a day. The operating rule is therefore
+"interrupt the 500 most suspicious episodes of the day", which in practice
+means setting the cut-off at whatever score is exceeded about 500 times a day.
+
+Only the order matters here. Model A and Model B interrupt the same episodes,
+send the same customers to the phone, and stop the same takeovers. The cut-off
+would be a different number for each model, but it is read off the score
+distribution, not chosen for what the score means.
+
+The same holds whenever the decision is "take the top $k$" or "take the top
+$x$%": the limit is set by capacity.
+
+### When calibration is needed
+
+**Weighing probability against money.** Consider two episodes, each scored at
+the moment the customer is about to move money:
+
+| Episode | Amount at risk | ATO probability | Expected loss |
+|:-------:|---------------:|----------------:|--------------:|
+| E6      |          \$40  |            0.30 |         \$12  |
+| E7      |       \$4,000  |            0.02 |         \$80  |
+
+A ranker interrupts E6 first, since it is fifteen times more likely to be a
+takeover. But the expected loss, probability times amount, is almost seven
+times larger for E7. And an interruption is not free: a genuine customer who is
+made to call costs the bank an agent's time and some goodwill. Interrupting
+only when the expected loss outweighs that cost is possible only if 0.30 and
+0.02 are real probabilities. Fed scores that are inflated, the same rule would
+send far too many genuine customers to the phone.
+
+**Choosing between interventions.** Asking for a call is one option among
+several: let the episode continue, send a one-time code, ask the customer to
+call, or lock the account. Each has a different cost to a genuine customer and
+a different chance of stopping an attacker. Picking the right one for an
+episode is a comparison of expected costs, which again needs a probability.
+
+**Thresholds that mean something.** "Ask the customer to call when the ATO
+probability exceeds 5%" is a policy the business can reason about: at the
+limit, it accepts sending nineteen genuine customers to the phone to stop one
+takeover. With an uncalibrated score, a threshold of 0.05 is an arbitrary
+number that has to be re-tuned every time the model is retrained.
+
+**Comparing scores within an episode.** The model scores the episode as it
+unfolds: once at login, again when a payee is added, again at the transfer.
+With calibrated scores, 0.05 means the same thing at each of these points, so
+one policy can cover all of them and a jump from 0.01 to 0.20 after a change of
+phone number can be read as real evidence. Uncalibrated scores from different
+points are not comparable, even when each ranks well on its own.
+
+**Forecasting.** Summing calibrated probabilities over a day's episodes gives
+the expected number of takeovers, and summing probability times amount at risk
+gives the expected loss. Both feed call-centre staffing and loss provisioning.
+Summing uncalibrated scores gives a number with no interpretation.
+
+### Why ATO models are often miscalibrated
+
+Takeovers are rare, often fewer than one episode in ten thousand, so models are
+commonly trained on data where genuine episodes have been downsampled to
+balance the classes. Such a model learns that takeovers are roughly as common
+as genuine activity, and its scores are inflated accordingly: an episode it
+scores 0.5 has a real takeover probability near 0.01%, not 50%. The ranking is
+unaffected, which is why this goes unnoticed as long as the model is only
+evaluated by AUC.
+
+## Historical notes: why bank scores are usually rankings
+
+Delivering a ranking and leaving the probabilities to someone else is a habit
+much older than machine learning in banking. It comes from credit scoring, and
+it was shaped partly by regulation and partly by how scores are built and sold.
+
+### The credit score was designed as a ranking
+
+Fair, Isaac and Company was founded in 1956 and sold its first credit
+scorecards to lenders in the late 1950s; the general-purpose FICO score
+followed in 1989. A scorecard awards points for each attribute of an applicant
+and adds them up. The familiar 300 to 850 range is a convention: the scale is
+set so that a fixed number of points doubles the odds of repayment.
+
+Underneath, then, the score is a rescaled log-odds. But what the score promises
+is only that a higher number is a safer borrower. The default rate behind a
+score of 680 is not fixed. It differs between lenders and products, and it
+moves with the economy: during the 2007 to 2009 crisis, borrowers at a given
+score defaulted far more often than borrowers at the same score a few years
+earlier. Lenders therefore keep their own tables of observed default rate by
+score band, and set their cut-offs from those.
+
+### What regulation asked for
+
+Regulation never forbade probabilities. What it rewarded was scores that are
+explainable, stable and demonstrably able to separate good from bad, and none
+of those requires calibration.
+
+**Explaining decisions.** In the United States, the Equal Credit Opportunity
+Act of 1974 and its Regulation B require a scoring system to be "empirically
+derived, demonstrably and statistically sound", and require lenders to tell a
+declined applicant the principal reasons. This favoured additive scorecards,
+whose points translate directly into reasons, validated by showing that the
+score discriminates (the KS statistic, the Gini coefficient). A score can meet
+all of this without being a probability.
+
+**Capital.** Basel II (2004) did ask for probabilities: a bank using its own
+ratings must estimate a probability of default for each rating grade. But the
+requirement is met in two steps. A scorecard first ranks borrowers into grades;
+each grade is then assigned a long-run average default rate, with a margin of
+conservatism. Ranking and calibration became separate deliverables, often built
+and validated by separate teams.
+
+**Model governance.** Under model risk guidance such as the US supervisors'
+SR 11-7 (2011), changing a model means independent validation and sign-off. A
+cut-off, on the other hand, is a business policy that can be moved the same
+day. Banks learned to freeze the score and steer with cut-offs, which again
+treats the score as an ordering and nothing more.
+
+### Fraud scores inherited the convention
+
+The first widely deployed fraud model, HNC Software's Falcon (1992), was a
+neural network for card fraud that returned a score from 1 to 999. It was
+trained on data pooled from many card issuers. Fraud rates differ from one
+bank to the next and from one month to the next, so the vendor could not
+promise that a 900 meant the same probability everywhere. It promised rank
+ordering, and each bank chose its own cut-off, usually from the volume of
+alerts its operations could handle and the number of false alarms per fraud it
+would tolerate.
+
+The call-centre rule described earlier is exactly this arrangement.
+
+### What this means for an ATO model
+
+An ATO model built inside a bank tends to inherit all three habits: a score
+validated on ranking metrics, thresholds owned by operations and tuned to
+capacity, and calibration left as a later step, if it happens at all. That is
+adequate as long as the only decision is whom to send to the call centre. The
+cases in the previous section (weighing amounts at risk, choosing between
+interventions, comparing scores within an episode) are where it stops being
+enough.
+
+The rest of this notebook looks at how to measure calibration and how to
+restore it.
