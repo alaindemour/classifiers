@@ -194,3 +194,1113 @@ enough.
 
 The rest of this notebook looks at how to measure calibration and how to
 restore it.
+
+## Platt scaling on a black-box model
+
+We now fix a miscalibrated score in the simplest way there is. The ATO model
+is treated as a black box: it may be a large transformer reading the whole
+sequence of events in an episode, but we never look inside. All we use is the
+score it returns and, once the truth is known, whether the episode was a
+takeover.
+
+To keep the pictures readable this first example is deliberately unrealistic
+in one respect: about one episode in eight is a takeover. Rare events, and the
+other complications of real data, come later.
+
+```{python}
+#| label: setup
+#| include: false
+import numpy as np
+import plotly.graph_objects as go
+from scipy.special import expit
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+
+from classifiers import COLORS, logit, reliability_table, show
+from classifiers.plotting import NEUTRAL
+```
+
+### A simulated black box
+
+Real data never reveals the true probability of a takeover, only whether one
+happened. A simulation does, which lets us check the answer. Each simulated
+episode has a true takeover probability; the outcome is drawn from it; and the
+black box returns a distorted version of it, too high on average and too
+extreme.
+
+```{python}
+#| label: simulate
+rng = np.random.default_rng(0)
+n = 100_000
+
+true_log_odds = rng.normal(-2.5, 1.5, n)
+p_true = expit(true_log_odds)
+y = rng.binomial(1, p_true)                # 1 = takeover
+
+score = expit(2 * true_log_odds + 3)       # what the black box returns
+
+# Half the episodes to fit the calibration, half to check it.
+fit, check = np.arange(n) < n // 2, np.arange(n) >= n // 2
+```
+
+The simulation has `{python} f"{n:,}"` episodes, of which
+`{python} f"{y.mean():.1%}"` are takeovers. The average score is
+`{python} f"{score.mean():.2f}"`, more than twice the takeover rate, so the
+scores are clearly not probabilities.
+
+### Seeing the problem
+
+A reliability diagram makes this visible. Sort the episodes by score, cut them
+into ten groups of equal size, and for each group compare the average score
+with the share of episodes that really were takeovers. For a calibrated model
+the two agree, and the points fall on the diagonal.
+
+```{python}
+#| label: fig-reliability-before
+#| fig-cap: "Reliability of the black-box score. Each point is a tenth of the episodes."
+before = reliability_table(score[check], y[check])
+
+fig = go.Figure()
+fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", name="perfect calibration",
+                line={"color": NEUTRAL, "dash": "dash", "width": 1.5})
+fig.add_scatter(x=before["mean_score"], y=before["observed_rate"],
+                mode="lines+markers", name="black box",
+                line={"color": COLORS[0], "width": 2}, marker={"size": 9})
+fig.update_layout(xaxis_title="average score in group",
+                  yaxis_title="observed takeover rate",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+Over most of the range the points lie far below the diagonal: the black box
+overstates the risk. Among the episodes it scores around 0.9, only about half
+are takeovers. At the very lowest scores it errs slightly the other way, which
+is what "too extreme" means: high scores are too high and low scores too low.
+
+### The technique
+
+Platt scaling assumes the black box has the right idea but expresses it on the
+wrong scale. It corrects the scale with two numbers.
+
+1. Convert each score to log-odds: $\ell = \ln \dfrac{s}{1 - s}$.
+2. Model the calibrated probability as
+   $$
+   p = \sigma(a\,\ell + b), \qquad \sigma(t) = \frac{1}{1 + e^{-t}}.
+   $$
+3. Choose $a$ and $b$ so that these probabilities best match the observed
+   outcomes.
+
+Step 3 is a logistic regression with a single input, the log-odds of the
+score, and the takeover label as its target. The slope $a$ stretches or
+compresses the scores: a value below 1 pulls over-confident scores back towards
+the middle. The intercept $b$ moves them all up or down together.
+
+The fit uses episodes kept aside for the purpose, and the result is checked on
+episodes the fit has not seen.
+
+```{python}
+#| label: platt
+platt = LogisticRegression(C=np.inf)       # plain, unpenalised fit
+platt.fit(logit(score[fit]).reshape(-1, 1), y[fit])
+a, b = platt.coef_[0, 0], platt.intercept_[0]
+
+
+def calibrate(s):
+    """Turn black-box scores into calibrated probabilities."""
+    return expit(a * logit(s) + b)
+
+
+calibrated = calibrate(score)
+```
+
+The fit gives $a =$ `{python} f"{a:.2f}"` and $b =$ `{python} f"{b:.2f}"`.
+Because this is a simulation we know the right answer: the black box doubled
+the true log-odds and added 3, so undoing it takes $a = 0.5$ and $b = -1.5$.
+Platt scaling has recovered both closely, from scores and outcomes alone.
+
+@fig-platt-map shows the resulting correction: the curve that turns a score
+into a probability.
+
+```{python}
+#| label: fig-platt-map
+#| fig-cap: "The fitted correction, with the observed takeover rates it was fitted to."
+grid = np.linspace(0.001, 0.999, 400)
+fitted_groups = reliability_table(score[fit], y[fit], bins=20)
+
+fig = go.Figure()
+fig.add_scatter(x=fitted_groups["mean_score"], y=fitted_groups["observed_rate"],
+                mode="markers", name="observed rate (20 groups)",
+                marker={"color": COLORS[0], "size": 9})
+fig.add_scatter(x=grid, y=calibrate(grid), mode="lines", name="Platt correction",
+                line={"color": COLORS[1], "width": 2})
+fig.update_layout(xaxis_title="black-box score",
+                  yaxis_title="takeover probability",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+### Checking the result
+
+The reliability diagram is redrawn on the held-out episodes, before and after
+the correction.
+
+```{python}
+#| label: fig-reliability-after
+#| fig-cap: "Reliability on held-out episodes, before and after Platt scaling."
+after = reliability_table(calibrated[check], y[check])
+
+fig = go.Figure()
+fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", name="perfect calibration",
+                line={"color": NEUTRAL, "dash": "dash", "width": 1.5})
+fig.add_scatter(x=before["mean_score"], y=before["observed_rate"],
+                mode="lines+markers", name="black box",
+                line={"color": COLORS[0], "width": 2}, marker={"size": 9})
+fig.add_scatter(x=after["mean_score"], y=after["observed_rate"],
+                mode="lines+markers", name="after Platt scaling",
+                line={"color": COLORS[1], "width": 2}, marker={"size": 9})
+fig.update_layout(xaxis_title="average score in group",
+                  yaxis_title="observed takeover rate",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+After the correction the points sit close to the diagonal: a calibrated score of 0.3
+now means that about 30% of such episodes are takeovers.
+
+```{python}
+#| label: metrics
+#| include: false
+m = {
+    name: (roc_auc_score(y[check], s[check]),
+           brier_score_loss(y[check], s[check]),
+           log_loss(y[check], s[check]))
+    for name, s in [("before", score), ("after", calibrated)]
+}
+```
+
+|                         | Black box | After Platt scaling |
+|:------------------------|----------:|--------------------:|
+| ROC AUC (ranking)       | `{python} f"{m['before'][0]:.3f}"` | `{python} f"{m['after'][0]:.3f}"` |
+| Brier score             | `{python} f"{m['before'][1]:.3f}"` | `{python} f"{m['after'][1]:.3f}"` |
+| Log loss                | `{python} f"{m['before'][2]:.3f}"` | `{python} f"{m['after'][2]:.3f}"` |
+
+: Held-out episodes. For the Brier score and log loss, lower is better. {#tbl-platt}
+
+@tbl-platt confirms the point made at the start of the notebook. The AUC is
+identical, because the correction never changes the order of two episodes: the
+call-centre queue would be exactly the same. What has changed is the accuracy
+of the probabilities, which is what the Brier score and log loss measure.
+
+### What this needed, and what it ignored
+
+The whole procedure used two things: the scores of a set of episodes and their
+eventual outcomes. It did not need the model, its features or its training
+data, which is why it applies unchanged to any model.
+
+It also took several things for granted, each of which is examined later:
+
+- that takeovers are common enough to estimate rates easily;
+- that the distortion is a simple stretch and shift in log-odds, which Platt
+  scaling can undo exactly;
+- that the episodes used for fitting resemble the ones the correction will be
+  applied to.
+
+## Serving calibrated probabilities
+
+So far the correction has been applied to a table of scores after the fact. In
+production the model scores each episode as it happens, and the correction has
+to be applied at that moment, before anything acts on the score.
+
+The step itself is trivial: two numbers and a formula, which adds nothing
+measurable to the response time. What needs designing is everything around it:
+where the two numbers live, how they are kept up to date, and what the service
+hands back.
+
+```{dot}
+//| label: fig-serving
+//| fig-cap: "Calibration at serving time. The online path (top) applies the parameters; the offline loop (bottom) keeps them current."
+//| fig-width: 5.5
+//| fig-height: 2.6
+digraph serving {
+    rankdir=LR;
+    size="5.3,3";       // scale the drawing to fit the PDF text width
+    nodesep=0.35; ranksep=0.55;
+    fontname="Helvetica"; fontsize=11; fontcolor="#666666";
+    node [shape=box, style="rounded,filled", fillcolor="#eef4fc", color="#257de0",
+          fontname="Helvetica", fontsize=11, margin="0.14,0.08"];
+    edge [fontname="Helvetica", fontsize=10, color="#666666", fontcolor="#444444", arrowsize=0.7];
+
+    subgraph cluster_online {
+        label="Online: every episode"; labeljust=l; color="#cccccc"; style=rounded;
+        E [label="Episode"];
+        M [label="Black-box\nmodel"];
+        C [label="Calibrate"];
+        P [label="Policy"];
+        E -> M;
+        M -> C [label="raw score"];
+        C -> P [label="probability"];
+    }
+
+    subgraph cluster_offline {
+        label="Offline: on a schedule"; labeljust=l; color="#cccccc"; style=rounded;
+        node [fillcolor="#fdf1ea", color="#f47230"];
+        L [label="Score log", shape=cylinder];
+        O [label="Confirmed\noutcomes", shape=cylinder];
+        F [label="Refit a and b"];
+        V [label="Validate"];
+        S [label="Parameter\nstore", shape=cylinder];
+        L -> F; O -> F; F -> V; V -> S;
+    }
+
+    C -> L [style=dashed, constraint=false, label="scores,\nversions"];
+    S -> C [style=dashed, constraint=false, label="a, b"];
+}
+```
+
+### The calibrator is a small artifact of its own
+
+The fitted parameters are saved separately from the model, with their own
+version. They will be refitted far more often than the model is retrained,
+because the takeover rate drifts while the model stays the same. Keeping the
+two apart means a refresh is a parameter update, not a model release.
+
+Here the parameters fitted above are written out as they might sit in a
+parameter store. A real store would hold one entry per segment, for instance
+per channel and per point in the episode (login, payee added, transfer). This
+example has a single entry.
+
+```{python}
+#| label: parameter-store
+import json
+
+parameter_store = json.dumps(
+    {
+        "calibrator_version": "2026-12",
+        "method": "platt",
+        "segments": {"default": {"a": round(a, 4), "b": round(b, 4)}},
+    },
+    indent=2,
+)
+print(parameter_store)
+```
+
+### The serving function
+
+At serving time the service loads those parameters and applies them to each raw
+score. Three details matter more than the formula.
+
+- **It returns both numbers.** The response carries the raw score as well as
+  the probability, with the version of the model and of the calibrator. The raw
+  score must be logged: the next calibrator is fitted on raw scores, and they
+  cannot be recovered from probabilities once the parameters have changed.
+- **It guards the edges.** A raw score of exactly 0 or 1 has infinite log-odds,
+  so scores are clipped slightly inside that range first.
+- **It falls back safely.** An episode from a segment with no parameters of its
+  own uses the default entry.
+
+```{python}
+#| label: serving
+from dataclasses import dataclass
+
+MODEL_VERSION = "ato-model-7"          # illustrative
+
+
+@dataclass(frozen=True)
+class Calibrator:
+    a: float
+    b: float
+
+    def __call__(self, raw_score: float) -> float:
+        s = min(max(raw_score, 1e-6), 1 - 1e-6)     # keep the log-odds finite
+        return float(expit(self.a * logit(s) + self.b))
+
+
+# Done once when the service starts, and again whenever the store changes.
+store = json.loads(parameter_store)
+calibrators = {name: Calibrator(**params) for name, params in store["segments"].items()}
+
+
+def serve(episode_id: str, raw_score: float, segment: str = "default") -> dict:
+    """What the scoring service returns for one episode."""
+    calibrator = calibrators.get(segment, calibrators["default"])
+    return {
+        "episode_id": episode_id,
+        "raw_score": raw_score,
+        "ato_probability": round(calibrator(raw_score), 4),
+        "model_version": MODEL_VERSION,
+        "calibrator_version": store["calibrator_version"],
+    }
+
+
+print(json.dumps(serve("ep-001", raw_score=0.93), indent=2))
+```
+
+### Policies read the probability
+
+Everything downstream is written against the probability, never the raw score.
+The thresholds below are illustrative, but the point is general: a rule such as
+"ask for a call above 20%" keeps its meaning when the model is retrained,
+because the new model ships with a calibrator of its own.
+
+```{python}
+#| label: policy
+def policy(ato_probability: float) -> str:
+    if ato_probability >= 0.50:
+        return "lock the account"
+    if ato_probability >= 0.20:
+        return "ask the customer to call"
+    if ato_probability >= 0.05:
+        return "send a one-time code"
+    return "continue"
+
+
+responses = [serve(f"ep-{i:03d}", raw) for i, raw in enumerate([0.02, 0.40, 0.80, 0.93, 0.999], 1)]
+```
+
+| Episode | Raw score | ATO probability | Action |
+|:--------|----------:|----------------:|:-------|
+| `{python} responses[0]["episode_id"]` | `{python} responses[0]["raw_score"]` | `{python} f'{responses[0]["ato_probability"]:.3f}'` | `{python} policy(responses[0]["ato_probability"])` |
+| `{python} responses[1]["episode_id"]` | `{python} responses[1]["raw_score"]` | `{python} f'{responses[1]["ato_probability"]:.3f}'` | `{python} policy(responses[1]["ato_probability"])` |
+| `{python} responses[2]["episode_id"]` | `{python} responses[2]["raw_score"]` | `{python} f'{responses[2]["ato_probability"]:.3f}'` | `{python} policy(responses[2]["ato_probability"])` |
+| `{python} responses[3]["episode_id"]` | `{python} responses[3]["raw_score"]` | `{python} f'{responses[3]["ato_probability"]:.3f}'` | `{python} policy(responses[3]["ato_probability"])` |
+| `{python} responses[4]["episode_id"]` | `{python} responses[4]["raw_score"]` | `{python} f'{responses[4]["ato_probability"]:.3f}'` | `{python} policy(responses[4]["ato_probability"])` |
+
+: Five episodes as served. A raw score of 0.80 corresponds to a takeover probability under a third. {#tbl-served}
+
+### Keeping the parameters current
+
+The offline loop in @fig-serving runs on a schedule, or when monitoring raises
+an alert.
+
+1. **Log** every raw score with its episode, segment and versions.
+2. **Join** the log with confirmed outcomes once they have matured. Takeovers
+   are often reported weeks after the event, so the most recent period cannot
+   be used yet.
+3. **Refit** $a$ and $b$ on a recent window, exactly as in the previous
+   section.
+4. **Validate** before publishing: check the reliability diagram on held-out
+   episodes, and replay recent traffic to see how many episodes would cross
+   each threshold. New parameters change the number of customers asked to
+   call, and the call centre needs to know in advance.
+5. **Publish** to the parameter store, which the service reloads without being
+   redeployed.
+
+### Monitoring
+
+A calibrated score makes one check very simple: over any period, the sum of the
+probabilities served should match the number of takeovers eventually confirmed.
+
+```{python}
+#| label: monitoring
+#| include: false
+observed = int(y[check].sum())
+expected_calibrated = calibrated[check].sum()
+expected_raw = score[check].sum()
+```
+
+On the held-out episodes of the simulation there were
+`{python} f"{observed:,}"` takeovers. The calibrated probabilities sum to
+`{python} f"{expected_calibrated:,.0f}"`; the raw scores sum to
+`{python} f"{expected_raw:,.0f}"`. Tracked over time and by segment, a growing
+gap between expected and observed is the signal that the parameters are stale.
+
+### Two traps
+
+**Interventions hide outcomes.** If an episode is blocked outright, we may never
+learn whether it was a takeover. Asking the customer to call is better in this
+respect, because the verification call produces an answer. A calibrator fitted
+only on episodes that were allowed to proceed is fitted on a biased sample.
+
+**Recalibration moves volumes.** Thresholds are fixed in probability, so new
+parameters change how many episodes cross them. This is intended, since the
+thresholds now mean what they say, but operations will experience it as a
+change in workload.
+
+## Calibrating for an operating range
+
+The model and the decisions are built by two teams.
+
+- The **training team** builds the model. It answers to model governance,
+  which judges the model on ranking metrics such as ROC AUC over the whole
+  range of scores. It does not know where on that range the score will be
+  used.
+- The **decision engines team** turns scores into actions. It works in a tight
+  band of the score, the operating range, set by real-world constraints such as
+  the cost of friction and the cost of customers abandoning. It chooses that
+  range, and moves it when those costs or fraud patterns change.
+
+The decision engines team therefore knows something the training team does
+not: where on the score range accuracy actually matters. Calibration can use
+that knowledge.
+
+### A black box whose distortion bends
+
+Platt scaling assumes the distortion is a straight line in log-odds. In the
+earlier example it was, by construction. Here the black box is given a more
+realistic flaw: it is accurate for ordinary episodes and increasingly
+over-confident for the most suspicious ones. In log-odds its distortion is a
+curve.
+
+The decision engines team works with raw scores between 0.90 and 0.99.
+
+```{python}
+#| label: bent-simulate
+rng = np.random.default_rng(1)
+n_bent = 1_000_000
+
+bent_log_odds = rng.normal(-2.5, 1.5, n_bent)
+bent_y = rng.binomial(1, expit(bent_log_odds))
+
+# Accurate at the bottom, over-confident at the top.
+bent_score = expit(bent_log_odds + 4 * np.logaddexp(0, bent_log_odds))
+
+bent_fit = np.arange(n_bent) < n_bent // 2
+bent_check = ~bent_fit
+
+LOW, HIGH = 0.90, 0.99
+in_range = (bent_score >= LOW) & (bent_score <= HIGH)
+```
+
+The operating range holds `{python} f"{in_range.mean():.1%}"` of the
+`{python} f"{n_bent:,}"` simulated episodes.
+
+### Two ways to fit the same correction
+
+Both teams could fit a Platt correction, with the same two parameters. The
+difference is which episodes they fit it on.
+
+- A **global** fit uses every episode. This is what a team with no knowledge of
+  the operating range would do.
+- A **local** fit uses only the episodes inside the operating range.
+
+```{python}
+#| label: bent-fit
+def fit_platt(mask):
+    """Fit Platt scaling on the selected episodes; return a function of the raw score."""
+    model = LogisticRegression(C=np.inf)
+    model.fit(logit(bent_score[mask]).reshape(-1, 1), bent_y[mask])
+    slope, intercept = model.coef_[0, 0], model.intercept_[0]
+    return (lambda s: expit(slope * logit(s) + intercept)), slope, intercept
+
+
+global_cal, global_a, global_b = fit_platt(bent_fit)
+local_cal, local_a, local_b = fit_platt(bent_fit & in_range)
+```
+
+@fig-bent-log-odds shows both on log-odds axes, where a Platt correction is a
+straight line. The observed takeover rates follow a curve. The global fit
+spends its two parameters on a compromise across the whole curve, and has the
+wrong slope inside the operating range. The local fit is a straight line too,
+but it only has to match a short stretch of the curve, and over a short
+stretch a curve is nearly straight.
+
+```{python}
+#| label: fig-bent-log-odds
+#| fig-cap: "Observed takeover rates against the raw score, both in log-odds. The shaded band is the operating range."
+import pandas as pd
+
+edges = np.arange(-7.0, 9.5, 0.5)
+binned = (
+    pd.DataFrame({"x": logit(bent_score[bent_fit]), "y": bent_y[bent_fit]})
+    .assign(bin=lambda d: pd.cut(d["x"], edges))
+    .groupby("bin", observed=True)
+    .agg(x=("x", "mean"), rate=("y", "mean"), n=("y", "size"))
+    .query("n >= 500 and 0 < rate < 1")
+)
+
+line_x = np.linspace(-7, 9, 200)
+ticks = [0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999]
+
+fig = go.Figure()
+fig.add_vrect(x0=logit(LOW), x1=logit(HIGH), fillcolor=NEUTRAL, opacity=0.15, line_width=0,
+              annotation_text="operating range", annotation_position="top left")
+fig.add_scatter(x=line_x, y=logit(global_cal(expit(line_x))), mode="lines",
+                name="global fit", line={"color": COLORS[0], "width": 2})
+fig.add_scatter(x=line_x, y=logit(local_cal(expit(line_x))), mode="lines",
+                name="local fit", line={"color": COLORS[1], "width": 2})
+fig.add_scatter(x=binned["x"], y=logit(binned["rate"]), mode="markers",
+                name="observed", marker={"color": "#333333", "size": 8})
+fig.update_layout(
+    xaxis={"title": "raw score (log-odds scale)", "tickvals": logit(np.array(ticks)),
+           "ticktext": [str(t) for t in ticks]},
+    yaxis={"title": "takeover rate (log-odds scale)", "tickvals": logit(np.array(ticks)),
+           "ticktext": [str(t) for t in ticks], "range": [-7.5, 3.5]},
+)
+show(fig)
+```
+
+### Inside the operating range
+
+@fig-bent-reliability checks both corrections on held-out episodes from the
+operating range only.
+
+```{python}
+#| label: fig-bent-reliability
+#| fig-cap: "Reliability on held-out episodes inside the operating range."
+held = bent_check & in_range
+global_p, local_p = global_cal(bent_score), local_cal(bent_score)
+rel_global = reliability_table(global_p[held], bent_y[held], bins=8)
+rel_local = reliability_table(local_p[held], bent_y[held], bins=8)
+
+fig = go.Figure()
+fig.add_scatter(x=[0.4, 0.8], y=[0.4, 0.8], mode="lines", name="perfect calibration",
+                line={"color": NEUTRAL, "dash": "dash", "width": 1.5})
+fig.add_scatter(x=rel_global["mean_score"], y=rel_global["observed_rate"],
+                mode="lines+markers", name="global fit",
+                line={"color": COLORS[0], "width": 2}, marker={"size": 9})
+fig.add_scatter(x=rel_local["mean_score"], y=rel_local["observed_rate"],
+                mode="lines+markers", name="local fit",
+                line={"color": COLORS[1], "width": 2}, marker={"size": 9})
+fig.update_layout(xaxis_title="average calibrated probability in group",
+                  yaxis_title="observed takeover rate",
+                  xaxis_range=[0.4, 0.8], yaxis_range=[0.4, 0.8])
+show(fig)
+```
+
+```{python}
+#| label: bent-numbers
+#| include: false
+top = bent_check & (bent_score >= 0.985) & (bent_score <= HIGH)
+top_rate = bent_y[top].mean()
+top_global = global_p[top].mean()
+top_local = local_p[top].mean()
+
+lock_global = int((global_p[held] >= 0.70).sum())
+lock_local = int((local_p[held] >= 0.70).sum())
+
+obs_in, obs_all = int(bent_y[held].sum()), int(bent_y[bent_check].sum())
+exp = {
+    "global": (global_p[held].sum(), global_p[bent_check].sum()),
+    "local": (local_p[held].sum(), local_p[bent_check].sum()),
+}
+```
+
+The global fit is too steep here: it understates the risk slightly at the
+bottom of the range and overstates it at the top. For held-out episodes with a
+raw score between 0.985 and 0.99, the observed takeover rate is
+`{python} f"{top_rate:.0%}"`. The local fit says
+`{python} f"{top_local:.0%}"`; the global fit says
+`{python} f"{top_global:.0%}"`.
+
+An error of that size changes decisions. Under a rule that locks the account
+at a probability of 70% or more, the global fit would lock
+`{python} f"{lock_global:,}"` of the held-out accounts in the operating range.
+The local fit would lock `{python} f"{lock_local:,}"`, because it correctly
+finds that none of them reaches 70%.
+
+### What the local fit gives up
+
+|                                  | Observed | Global fit | Local fit |
+|:---------------------------------|---------:|-----------:|----------:|
+| Takeovers in the operating range | `{python} f"{obs_in:,}"` | `{python} f"{exp['global'][0]:,.0f}"` | `{python} f"{exp['local'][0]:,.0f}"` |
+| Takeovers over all episodes      | `{python} f"{obs_all:,}"` | `{python} f"{exp['global'][1]:,.0f}"` | `{python} f"{exp['local'][1]:,.0f}"` |
+
+: Expected takeovers (the sum of calibrated probabilities) against observed, on held-out episodes. {#tbl-local}
+
+@tbl-local shows the trade. Inside the operating range the local fit is the
+more accurate of the two. Over all episodes it is badly wrong, because outside
+its range it is being extrapolated, as the orange line in @fig-bent-log-odds
+makes plain. The global fit is the reverse: sound in total, less accurate
+exactly where the decisions are taken.
+
+Three consequences follow.
+
+- **A local correction is valid only inside its range.** Its parameters should
+  record that range, and the service should refuse, or at least flag, a score
+  outside it. If the decision engines team moves its thresholds, the
+  correction must be refitted for the new range.
+- **Some uses need the whole range.** Forecasting total takeovers, adding up
+  expected losses and comparing scores within an episode all rely on
+  probabilities being right everywhere. Those keep using a global correction.
+  The two coexist: one for the full range, one for each operating range.
+- **The operating range is where outcomes are hardest to observe.** These are
+  the episodes the decision engine interrupts, so their outcomes are altered
+  or never seen. The most precise calibration is wanted exactly where the data
+  has been most disturbed. The usual remedies are to rely on the outcomes of
+  verification calls, or to let a small random share of episodes proceed
+  untouched.
+
+At its narrowest, the operating range is a single threshold, and local
+calibration reduces to one question: which raw score corresponds to the
+probability at which intervening becomes worthwhile? That is the score-to-odds
+table lenders have kept for decades, described in the historical notes.
+
+### In the parameter store
+
+A local correction is one more entry in the parameter store, with two
+additions: the consumer it was fitted for and the range in which it may be
+used.
+
+```{python}
+#| label: local-entry
+print(json.dumps(
+    {
+        "calibrator_version": "2026-12",
+        "fitted_on_model": MODEL_VERSION,
+        "entries": {
+            "global": {"a": round(global_a, 4), "b": round(global_b, 4)},
+            "call-centre-engine": {
+                "a": round(local_a, 4),
+                "b": round(local_b, 4),
+                "valid_raw_score_range": [LOW, HIGH],
+            },
+        },
+    },
+    indent=2,
+))
+```
+
+## Do we need more elaborate methods?
+
+Platt scaling is the simplest of a family of calibration methods. The others
+exist mainly to follow a correction curve that bends over the full range of
+scores. Fitted per channel and over a narrow operating range, Platt scaling
+does not have that problem, so the others have a smaller part to play here.
+
+| Method | What it is | Where it would matter here |
+|:-------|:-----------|:---------------------------|
+| Platt scaling | A straight line in log-odds: slope and intercept | The serving-time correction in each operating range |
+| Temperature scaling | Platt scaling with the intercept fixed at zero | Not suitable: the intercept is what tracks the takeover rate |
+| Beta calibration | Platt scaling with a third parameter, for distortions that differ at the two ends | A wide range where one line is not quite enough |
+| Isotonic regression | Any increasing step function, with no assumed shape | Checking a Platt fit, and the full-range correction |
+| Binning | The observed rate in each band of scores | The reliability diagram itself |
+
+: The main calibration methods and their role in this design. {#tbl-methods}
+
+Two of these roles deserve a closer look.
+
+### Isotonic regression as a check
+
+A local Platt fit rests on one claim: inside the operating range, the curve is
+close to a straight line in log-odds. Isotonic regression assumes only that a
+higher score never means a lower probability, so it can test that claim. If
+the two agree, the straight line is confirmed. If they part company, the range
+is too wide for one line.
+
+```{python}
+#| label: fig-isotonic-check
+#| fig-cap: "Local Platt fit and isotonic regression inside the operating range, with observed rates in twelve bands."
+from sklearn.isotonic import IsotonicRegression
+
+fit_range = bent_fit & in_range
+isotonic = IsotonicRegression(out_of_bounds="clip").fit(bent_score[fit_range], bent_y[fit_range])
+
+grid = expit(np.linspace(logit(LOW), logit(HIGH), 300))
+bands = (
+    pd.DataFrame({"s": bent_score[fit_range], "y": bent_y[fit_range]})
+    .assign(band=lambda d: pd.cut(logit(d["s"]), 12))
+    .groupby("band", observed=True)
+    .agg(s=("s", "mean"), rate=("y", "mean"))
+)
+iso_gap = np.abs(isotonic.predict(grid) - local_cal(grid))
+
+tick_scores = [0.90, 0.95, 0.97, 0.98, 0.99]
+fig = go.Figure()
+fig.add_scatter(x=logit(grid), y=isotonic.predict(grid), mode="lines", name="isotonic regression",
+                line={"color": COLORS[2], "width": 2, "shape": "hv"})
+fig.add_scatter(x=logit(grid), y=local_cal(grid), mode="lines", name="local Platt fit",
+                line={"color": COLORS[1], "width": 2})
+fig.add_scatter(x=logit(bands["s"]), y=bands["rate"], mode="markers", name="observed",
+                marker={"color": "#333333", "size": 8})
+fig.update_layout(
+    xaxis={"title": "raw score", "tickvals": logit(np.array(tick_scores)),
+           "ticktext": [str(t) for t in tick_scores]},
+    yaxis={"title": "takeover probability", "range": [0.35, 0.75]},
+)
+show(fig)
+```
+
+In @fig-isotonic-check the isotonic steps wander around the Platt line without
+departing from it in any systematic way. Half the time the two are within
+`{python} f"{np.median(iso_gap) * 100:.1f}"` percentage points of each other. The jumps at the two ends are an artefact of
+isotonic regression, whose first and last steps rest on very few episodes.
+The straight line is adequate over this range, and it is the better thing to
+serve: two numbers that can be read, versioned and audited, against a table of
+steps whose detail is mostly noise.
+
+### The full-range correction
+
+Forecasting total takeovers, adding up expected losses and comparing scores
+within an episode need probabilities that are right everywhere, and over the
+full range the curve does bend. This is where a method with no assumed shape
+earns its place.
+
+```{python}
+#| label: isotonic-global
+#| include: false
+isotonic_global = IsotonicRegression(out_of_bounds="clip").fit(bent_score[bent_fit], bent_y[bent_fit])
+iso_p = isotonic_global.predict(bent_score)
+iso_all, iso_in = iso_p[bent_check].sum(), iso_p[held].sum()
+```
+
+Fitted on every episode, isotonic regression expects
+`{python} f"{iso_all:,.0f}"` takeovers among all held-out episodes, against
+`{python} f"{obs_all:,}"` observed, and `{python} f"{iso_in:,.0f}"` in the
+operating range, against `{python} f"{obs_in:,}"`. It is sound in both places,
+which neither Platt fit managed in @tbl-local. It can afford to be: with half a
+million episodes to fit on, every step is well supported.
+
+A flexible full-range correction is, in effect, many local straight lines
+joined end to end. The design therefore uses both: one full-range correction
+of this kind for the uses that need it, and a local Platt fit for each channel
+and operating range, where the data is scarcer and two parameters are all it
+can support.
+
+## How narrow can the range be?
+
+Narrowing the operating range makes the straight-line assumption safer. It
+also creates the opposite problem: with a narrow range and a single channel's
+data, even two parameters can be one too many.
+
+The difficulty is the slope. An intercept is estimated from how many episodes
+are takeovers. A slope is estimated from how the takeover rate changes across
+the range, and in a narrow range it barely changes. The data then says little
+about the slope, and the fitted value is mostly noise.
+
+The experiment below takes a tighter range, raw scores from 0.95 to 0.98, and
+repeatedly draws samples of a given size from it, as a single channel might
+supply. Each sample is used to fit three corrections:
+
+- **Platt, slope and intercept**, as before;
+- **intercept only**, with the slope taken from the fit on the whole operating
+  range, where it is well determined;
+- **a single rate**: the share of takeovers in the sample, the same for every
+  episode in the range.
+
+Each is then compared with the true probabilities, which the simulation knows.
+
+```{python}
+#| label: narrow-experiment
+from scipy.optimize import brentq
+
+TIGHT_LOW, TIGHT_HIGH = 0.95, 0.98
+tight = (bent_score >= TIGHT_LOW) & (bent_score <= TIGHT_HIGH)
+
+pool_x, pool_y = logit(bent_score[bent_fit & tight]), bent_y[bent_fit & tight]
+eval_x = logit(bent_score[bent_check & tight])
+eval_truth = expit(bent_log_odds[bent_check & tight])
+
+CENTRE, EDGE = 0.97, TIGHT_HIGH
+sizes, repeats = [200, 500, 1000, 2000, 5000], 200
+sampler = np.random.default_rng(2)
+
+
+def rmse(predicted):
+    """Typical error against the true probabilities, in percentage points."""
+    return 100 * np.sqrt(np.mean((predicted - eval_truth) ** 2))
+
+
+results = {}
+for size in sizes:
+    errors, slopes, at_centre, at_edge = {"platt": [], "intercept": [], "rate": []}, [], [], []
+    for _ in range(repeats):
+        pick = sampler.choice(len(pool_x), size, replace=False)
+        x, outcome = pool_x[pick], pool_y[pick]
+
+        model = LogisticRegression(C=np.inf).fit(x.reshape(-1, 1), outcome)
+        slope, intercept = model.coef_[0, 0], model.intercept_[0]
+        errors["platt"].append(rmse(expit(slope * eval_x + intercept)))
+        slopes.append(slope)
+        at_centre.append(expit(slope * logit(CENTRE) + intercept))
+        at_edge.append(expit(slope * logit(EDGE) + intercept))
+
+        # Intercept only: the slope is borrowed, the intercept matches the sample's takeovers.
+        shift = brentq(lambda b: expit(local_a * x + b).sum() - outcome.sum(), -20, 20)
+        errors["intercept"].append(rmse(expit(local_a * eval_x + shift)))
+
+        errors["rate"].append(rmse(np.full_like(eval_truth, outcome.mean())))
+    results[size] = {
+        "errors": {k: np.mean(v) for k, v in errors.items()},
+        "slope": np.percentile(slopes, [5, 95]),
+        "centre": np.percentile(at_centre, [2.5, 97.5]),
+        "edge": np.percentile(at_edge, [2.5, 97.5]),
+    }
+```
+
+```{python}
+#| label: fig-narrow
+#| fig-cap: "Typical error of three corrections in a tight range, by the number of episodes used to fit them."
+labels = {"platt": "Platt, slope and intercept", "intercept": "intercept only", "rate": "single rate"}
+
+fig = go.Figure()
+for colour, key in zip(COLORS, labels):
+    fig.add_scatter(x=sizes, y=[results[n]["errors"][key] for n in sizes],
+                    mode="lines+markers", name=labels[key],
+                    line={"color": colour, "width": 2}, marker={"size": 9})
+fig.update_layout(
+    xaxis={"title": "episodes used for the fit", "type": "log", "tickvals": sizes,
+           "ticktext": [f"{n:,}" for n in sizes]},
+    yaxis={"title": "typical error (percentage points)", "rangemode": "tozero"},
+)
+show(fig)
+```
+
+@fig-narrow shows three things.
+
+- **With few episodes, the full Platt fit is the worst of the three.** With 200
+  episodes its typical error is
+  `{python} f"{results[200]['errors']['platt']:.1f}"` points, more than the
+  `{python} f"{results[200]['errors']['rate']:.1f}"` points of a single rate.
+  The cause is the slope: across samples of 500 episodes the fitted slope
+  ranges from `{python} f"{results[500]['slope'][0]:.2f}"` to
+  `{python} f"{results[500]['slope'][1]:.2f}"`, around a true value near
+  `{python} f"{local_a:.2f}"`. A negative slope means the correction ranks
+  episodes in the wrong order inside the range.
+- **A single rate stops improving.** It ignores the real, if modest, rise in
+  risk across the range, so however much data it is given its error levels off
+  near `{python} f"{results[5000]['errors']['rate']:.1f}"` points.
+- **Fitting only the intercept is best at every size.** It keeps the one
+  parameter the sample can estimate well, and takes the slope from where there
+  is enough data to determine it.
+
+The practical rule is to fit per channel and per range only what that channel
+and range can support. Where data is plentiful that is both parameters. Where
+it is not, the slope comes from a broader fit (the whole operating range, or
+all channels together) and only the intercept is local. This costs little,
+because the intercept is also the parameter that has to follow the takeover
+rate.
+
+## How sure is the probability at the threshold?
+
+The decision engines team compares a calibrated probability with a break-even
+probability. The comparison is only as good as the precision of the calibrated
+probability, and a fitted correction never states its own precision.
+
+The same experiment supplies it. For each sample size, the full Platt fit was
+repeated on 200 fresh samples, which gives the spread of the calibrated
+probability at any chosen raw score.
+
+| Episodes used for the fit | At the centre of the range (raw score 0.97) | At its upper edge (raw score 0.98) |
+|--------------------------:|:-------------------------------------------:|:----------------------------------:|
+| 200   | `{python} f"{results[200]['centre'][0]:.0%} to {results[200]['centre'][1]:.0%}"` | `{python} f"{results[200]['edge'][0]:.0%} to {results[200]['edge'][1]:.0%}"` |
+| 500   | `{python} f"{results[500]['centre'][0]:.0%} to {results[500]['centre'][1]:.0%}"` | `{python} f"{results[500]['edge'][0]:.0%} to {results[500]['edge'][1]:.0%}"` |
+| 1,000 | `{python} f"{results[1000]['centre'][0]:.0%} to {results[1000]['centre'][1]:.0%}"` | `{python} f"{results[1000]['edge'][0]:.0%} to {results[1000]['edge'][1]:.0%}"` |
+| 2,000 | `{python} f"{results[2000]['centre'][0]:.0%} to {results[2000]['centre'][1]:.0%}"` | `{python} f"{results[2000]['edge'][0]:.0%} to {results[2000]['edge'][1]:.0%}"` |
+| 5,000 | `{python} f"{results[5000]['centre'][0]:.0%} to {results[5000]['centre'][1]:.0%}"` | `{python} f"{results[5000]['edge'][0]:.0%} to {results[5000]['edge'][1]:.0%}"` |
+
+: Range containing 95% of the calibrated probabilities across repeated fits. {#tbl-interval}
+
+@tbl-interval reads as follows. Suppose the break-even probability for a
+channel is 58%. A correction fitted on 500 episodes puts the probability at a
+raw score of 0.97 somewhere between
+`{python} f"{results[500]['centre'][0]:.0%}"` and
+`{python} f"{results[500]['centre'][1]:.0%}"`. The break-even lies inside that
+interval, so the data cannot say whether intervening at that score pays. With
+5,000 episodes the interval is
+`{python} f"{results[5000]['centre'][0]:.0%} to {results[5000]['centre'][1]:.0%}"`,
+which lies wholly below the break-even: intervening at that score does not
+pay, and the data is now enough to say so.
+
+Two further points follow from the table.
+
+- **Precision is worst at the edges of the range.** The interval at the upper
+  edge is wider than at the centre for every sample size, again because of the
+  slope. A threshold is best placed well inside the range it was calibrated
+  on, and a range is best chosen with the threshold near its middle.
+- **The interval belongs in the parameter store.** Published alongside each
+  entry, it tells the decision engine how much weight a probability can bear,
+  and it gives a direct test for when a channel has too little data: when the
+  interval at the threshold is wider than the decision can tolerate.
+
+In production the same intervals are obtained by refitting on resampled copies
+of the calibration data, since fresh samples are not available.
+
+## Should calibration live inside the model?
+
+With the two teams and their obligations as described, the question has a
+definite answer: calibration lives outside the model, as a serving-time step
+owned by the decision engines team. This section sets out why, and what each
+team owes the other.
+
+### What each team is accountable for
+
+|                 | Training team | Decision engines team |
+|:----------------|:--------------|:----------------------|
+| Answers to      | Model governance | The economics of each decision |
+| Judged on       | Ranking metrics (ROC AUC) over the full score range | Losses prevented, cost of friction, cost of abandonment |
+| Works on        | The whole score range | A tight operating range |
+| Knows the operating range | No | Yes, and chooses it |
+| Changes on      | The retraining and validation cycle | Whenever costs or thresholds move |
+
+: The two teams. {#tbl-teams}
+
+### The decision engines team needs probabilities
+
+The decision engines team builds an economic optimisation, and its inputs are
+probabilities. Interrupting an episode is worthwhile when the loss it is
+expected to prevent exceeds the cost it is expected to impose on a genuine
+customer:
+
+$$
+p \cdot L \;>\; (1 - p) \cdot (c_{\text{friction}} + c_{\text{abandon}})
+$$
+
+where $p$ is the takeover probability, $L$ the loss if the takeover succeeds,
+$c_{\text{friction}}$ the cost of putting a genuine customer through the
+intervention, and $c_{\text{abandon}}$ the expected value lost when some of
+those customers give up. The break-even probability is
+
+$$
+p^* = \frac{c_{\text{friction}} + c_{\text{abandon}}}{c_{\text{friction}} + c_{\text{abandon}} + L}.
+$$
+
+Every term on the right is in money, so $p$ must be a real probability, and it
+must be accurate near $p^*$. The previous section showed what is at stake: a
+correction fitted without knowledge of the operating range was off by about
+eight points at the top of that range, enough to push more than a thousand
+held-out episodes across a threshold they should not have crossed.
+
+### Why the training team cannot supply them
+
+**Governance does not see calibration.** The training team is validated on ROC
+AUC, which depends only on the order of the scores. Two models with the same
+AUC can differ arbitrarily in what a score of 0.9 means, as the first section
+showed. A calibration built into the model would be neither measured nor
+protected by the process the training team answers to. A retrained model can
+pass governance with a better AUC and a completely different score scale.
+
+**The operating range is not theirs to know.** Accuracy is needed in a narrow
+band chosen by the decision engines team. A correction fitted over the whole
+range, the only kind the training team can fit, is a compromise that is least
+accurate where the decisions are taken.
+
+**The range moves on a different clock.** The operating range shifts when the
+cost of friction or of abandonment changes, or when a channel's traffic
+changes. If calibration were inside the model, each such shift would require a
+model change and a governance cycle, validated by a metric that cannot detect
+the thing being changed.
+
+### Calibration must be refitted more often than the model is retrained
+
+The three reasons above are about who knows what. There is a further reason
+that would hold even if one team did everything: the two things change at
+different speeds.
+
+**The takeover rate moves faster than the model.** Attack campaigns start and
+stop within weeks. What makes an episode look suspicious changes much more
+slowly, so a model's ranking stays good for a long time while its probabilities
+go stale. A model is retrained perhaps a few times a year, and each release
+passes through governance. A calibration that has to follow the takeover rate
+cannot wait for that cycle.
+
+**A change in the takeover rate is a change in one number.** If attacks become
+$k$ times as frequent, in odds, and nothing else changes, the correct
+probabilities are obtained by adding $\ln k$ to the intercept $b$ of the Platt
+correction. The slope and the model are untouched. Kept outside the model, this
+is a parameter update that can be made in days. Built into the model, it is a
+model release.
+
+**What happens when calibration is frozen inside the model.** The training
+team has seen this at first hand. A model was calibrated inside the black box
+using data from a period when attacks were temporarily elevated. The
+calibration was correct for that period, and it fixed that period's takeover
+rate into the model's output. When the spike passed, the model went on
+reporting spike-level probabilities, and the decisions built on them were
+distorted until the model itself could be replaced.
+
+The size of such an error is easy to work out. Suppose attacks were three times
+as frequent during the spike. Every probability then carries an extra
+$\ln 3 \approx 1.1$ in log-odds once the spike is over:
+
+| True probability after the spike | Reported by the frozen calibration |
+|---------------------------------:|-----------------------------------:|
+| 1%                               | 3%                                 |
+| 5%                               | 14%                                |
+| 20%                              | 43%                                |
+| 50%                              | 75%                                |
+
+: The effect of a calibration fitted while attacks were three times as frequent. {#tbl-spike}
+
+An engine that interrupts above a break-even probability would, on these
+numbers, interrupt a large number of genuine customers whose true risk is well
+below it, and pay the cost of friction and abandonment for each. The ranking is
+unaffected throughout, so ROC AUC shows nothing wrong.
+
+An external calibrator fitted during a spike makes the same error. The
+difference is in what happens next: monitoring shows expected takeovers
+running ahead of observed ones, and the parameters are refitted within days,
+with no change to the model.
+
+**Calibration needs data the model has not seen.** A model is over-confident
+on the episodes it was trained on, so a correction must be fitted on separate
+and more recent episodes. It is a distinct fitting step with its own data
+wherever it is packaged, which removes most of the apparent simplicity of
+doing it inside the model.
+
+**Two kinds of problem stay distinguishable.** With raw scores and
+probabilities logged separately, a fall in ranking quality and a drift in
+calibration are visibly different events. The first is the training team's to
+fix by retraining; the second is the decision engines team's to fix by
+refitting. With calibration inside the model, both appear as "the model is
+wrong" and both lead to a retrain.
+
+### One calibrator per channel and operating range
+
+There is enough data to calibrate each channel separately, and two things make
+that the right choice.
+
+The same raw score does not mean the same thing on every channel. If episodes
+scored 0.9 are takeovers 50% of the time on the mobile app and 40% of the time
+on the website, a single correction returns one number for both and is wrong
+for each. No function of the score alone can do better, because the two groups
+have the same score.
+
+The economics differ by channel as well. Friction costs more where the
+alternative is a phone call than where it is a prompt on a device already in
+the customer's hand, and abandonment rates differ accordingly. Each channel
+therefore has its own break-even probability and its own operating range.
+
+So the unit of calibration is the pair of channel and operating range. Each
+pair has its own entry in the parameter store, fitted on that channel's
+episodes in that range. With enough data per channel, each entry is fitted
+directly, with no need to borrow strength from the other channels.
+
+### What the training team does provide
+
+Keeping calibration outside the model does not leave the training team with
+nothing to do. The arrangement depends on four things from them.
+
+- **A raw score that is never post-processed silently.** Any rescaling changes
+  what every calibrator downstream was fitted on.
+- **A version on every score.** Each calibrator is bound to the model version
+  it was fitted on, and the service refuses to pair it with another.
+- **Scores from a new model before it goes live.** A new model's scores on
+  recent episodes, delivered in advance, let the decision engines team fit and
+  check its calibrators before the switch, not after.
+- **Sound training practice.** Correcting for the downsampling of genuine
+  episodes and training with log loss keep the raw score close to a
+  probability, which keeps the external corrections small and stable. This is
+  welcome, but the decision engines team does not rely on it.
+
+### The calibrators need their own controls
+
+Model governance, working from ranking metrics, cannot validate a calibrator.
+The decision engines team therefore applies its own checks to each entry
+before it is published:
+
+- reliability on held-out episodes of that channel, inside the operating
+  range;
+- expected against observed takeovers, per channel;
+- the effect on volumes, by replaying recent traffic through the new
+  parameters;
+- the range of raw scores for which the entry is valid.
+
+### The resulting arrangement
+
+| Concern | Owner | Where it lives |
+|:--------|:------|:---------------|
+| Ranking quality over the full range | Training team | The model |
+| Evidence for model governance (ROC AUC) | Training team | Model validation |
+| Sampling correction and training loss | Training team | The model |
+| Score version, and advance scores for new models | Training team | Handover to the decision engines team |
+| Probability in the operating range, per channel | Decision engines team | Serving-time calibration step |
+| Break-even probabilities and thresholds | Decision engines team | Decision engine |
+| Calibration checks and monitoring | Decision engines team | Offline loop and monitoring |
+
+: Who owns what, and where it lives. {#tbl-division}
+
+The serving-time calibration step is therefore permanent, not a stopgap until
+the model improves. It is the interface between the two teams: the training
+team hands over a ranking that governance has approved, and the decision
+engines team turns it into the probabilities its economics require, for each
+channel and operating range, on its own schedule.

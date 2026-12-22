@@ -17,7 +17,12 @@ from IPython.display import SVG, display
 
 INTERACTIVE_FORMATS = ("html", "revealjs")
 
-pio.templates.default = "plotly_white"
+# Series colours, used in this order. NEUTRAL is for reference lines.
+COLORS = ["#257de0", "#f47230", "#00b894"]
+NEUTRAL = "#8a8a8a"
+
+pio.templates["classifiers"] = go.layout.Template(layout={"colorway": COLORS})
+pio.templates.default = "plotly_white+classifiers"
 
 
 def output_format() -> str:
