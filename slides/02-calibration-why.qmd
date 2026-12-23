@@ -69,20 +69,27 @@ Ranking and calibration became **separate deliverables**.
 
 {{< include ../notebooks/_tbl-views.md >}}
 
-## The capacity is going away
+## Manual labour is no longer the limit
 
-- Most of our fraud processes end at a person, and **headcount sets the threshold**
-- **Card payments** are the exception: no queue, so decisions run on revenue
-- A push notification has **no capacity limit** either
+- Today most suspicious cases go to **a person**: an agent, a credit
+  specialist, a disputes handler
+- We can act on only **as many cases as those people can handle**
+- Digital step-ups remove that limit: a push notification can be sent **any
+  number of times**
+- **Card payments** already work this way, and run on revenue
 
-With nothing to fill, what limits intervention is **friction and abandonment**.
-Those are costs in **money**, not in headcount.
+Once labour is not scarce, what limits intervention is **friction and
+abandonment**: costs in **money**, not in headcount.
 
 ## Why this goes unnoticed
 
-- Takeovers are rare, so models are trained on downsampled data
-- The scores come out **inflated**: a 0.5 can mean a real probability near 0.01%
-- The ranking is unaffected, so **AUC shows nothing wrong**
+- **We only measure ranking.** ROC AUC looks at the order of the scores, so
+  inflated scores get exactly the same AUC
+- **Training inflates scores without changing their order.** Takeovers are
+  rare, so genuine episodes are downsampled; a 0.5 can then mean a real
+  probability near 0.01%
+- **Nobody reads the score as a probability.** Thresholds come from capacity,
+  so a wrong scale never shows up as a wrong decision
 
 ## The ask
 
