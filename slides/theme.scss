@@ -1,0 +1,45 @@
+/*-- scss:defaults --*/
+
+// Colours: one accent for titles, shades of grey for everything else.
+$accent: #1f5fa8;
+$grey-strong: #2b2b2b;   // bold text
+$grey-body: #4a4a4a;     // running text
+$grey-muted: #7a7a7a;    // subtitles, slide numbers, table rules
+
+$body-color: $grey-body;
+$presentation-heading-color: $accent;
+$link-color: $accent;
+$presentation-font-size-root: 34px;
+$presentation-h2-font-size: 1.5em;
+$presentation-heading-font-weight: 600;
+
+/*-- scss:rules --*/
+
+.reveal {
+  // Bold stands out by being darker, not only heavier.
+  strong { color: $grey-strong; }
+
+  .slides section {
+    padding: 0 1.2em;          // extra room either side of the text
+    box-sizing: border-box;    // keep the padding inside the slide width
+    line-height: 1.4;
+  }
+
+  h2 {
+    margin-bottom: 0.8em;
+    padding-bottom: 0.25em;
+    border-bottom: 2px solid lighten($accent, 45%);
+  }
+
+  li { margin-bottom: 0.45em; }
+
+  .subtitle { color: $grey-muted; }
+
+  table {
+    margin-bottom: 0.8em;
+    th { color: $grey-strong; border-bottom: 2px solid $grey-muted; }
+    td { border-bottom: 1px solid lighten($grey-muted, 35%); }
+  }
+
+  .slide-number { color: $grey-muted; }
+}

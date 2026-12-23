@@ -1,0 +1,438 @@
+---
+title: "Calibration 2: Platt scaling on a black-box model"
+description: "The simplest calibration of an ATO score, and how to serve it in production."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+```{python}
+#| label: setup
+#| include: false
+import numpy as np
+import plotly.graph_objects as go
+from scipy.special import expit
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+
+from classifiers import COLORS, logit, reliability_table, show
+from classifiers.plotting import NEUTRAL
+```
+
+The [first notebook](02-calibration-why.qmd) explained why an account takeover
+(ATO) model needs to return probabilities and not only a ranking. This one
+restores calibration in the simplest setting, and then turns the correction
+into something that can run in production.
+
+## Platt scaling on a black-box model
+
+We now fix a miscalibrated score in the simplest way there is. The ATO model
+is treated as a black box: it may be a large transformer reading the whole
+sequence of events in an episode, but we never look inside. All we use is the
+score it returns and, once the truth is known, whether the episode was a
+takeover.
+
+To keep the pictures readable this first example is deliberately unrealistic
+in one respect: about one episode in eight is a takeover. Rare events, and the
+other complications of real data, come in the next notebook.
+
+### A simulated black box
+
+Real data never reveals the true probability of a takeover, only whether one
+happened. A simulation does, which lets us check the answer. Each simulated
+episode has a true takeover probability; the outcome is drawn from it; and the
+black box returns a distorted version of it, too high on average and too
+extreme.
+
+```{python}
+#| label: simulate
+rng = np.random.default_rng(0)
+n = 100_000
+
+true_log_odds = rng.normal(-2.5, 1.5, n)
+p_true = expit(true_log_odds)
+y = rng.binomial(1, p_true)                # 1 = takeover
+
+score = expit(2 * true_log_odds + 3)       # what the black box returns
+
+# Half the episodes to fit the calibration, half to check it.
+fit, check = np.arange(n) < n // 2, np.arange(n) >= n // 2
+```
+
+The simulation has `{python} f"{n:,}"` episodes, of which
+`{python} f"{y.mean():.1%}"` are takeovers. The average score is
+`{python} f"{score.mean():.2f}"`, more than twice the takeover rate, so the
+scores are clearly not probabilities.
+
+### Seeing the problem
+
+A reliability diagram makes this visible. Sort the episodes by score, cut them
+into ten groups of equal size, and for each group compare the average score
+with the share of episodes that really were takeovers. For a calibrated model
+the two agree, and the points fall on the diagonal.
+
+```{python}
+#| label: fig-reliability-before
+#| fig-cap: "Reliability of the black-box score. Each point is a tenth of the episodes."
+before = reliability_table(score[check], y[check])
+
+fig = go.Figure()
+fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", name="perfect calibration",
+                line={"color": NEUTRAL, "dash": "dash", "width": 1.5})
+fig.add_scatter(x=before["mean_score"], y=before["observed_rate"],
+                mode="lines+markers", name="black box",
+                line={"color": COLORS[0], "width": 2}, marker={"size": 9})
+fig.update_layout(xaxis_title="average score in group",
+                  yaxis_title="observed takeover rate",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+Over most of the range the points lie far below the diagonal: the black box
+overstates the risk. Among the episodes it scores around 0.9, only about half
+are takeovers. At the very lowest scores it errs slightly the other way, which
+is what "too extreme" means: high scores are too high and low scores too low.
+
+### The technique
+
+Platt scaling assumes the black box has the right idea but expresses it on the
+wrong scale. It corrects the scale with two numbers.
+
+1. Convert each score to log-odds: $\ell = \ln \dfrac{s}{1 - s}$.
+2. Model the calibrated probability as
+   $$
+   p = \sigma(a\,\ell + b), \qquad \sigma(t) = \frac{1}{1 + e^{-t}}.
+   $$
+3. Choose $a$ and $b$ so that these probabilities best match the observed
+   outcomes.
+
+Step 3 is a logistic regression with a single input, the log-odds of the
+score, and the takeover label as its target. The slope $a$ stretches or
+compresses the scores: a value below 1 pulls over-confident scores back towards
+the middle. The intercept $b$ moves them all up or down together.
+
+The fit uses episodes kept aside for the purpose, and the result is checked on
+episodes the fit has not seen.
+
+```{python}
+#| label: platt
+platt = LogisticRegression(C=np.inf)       # plain, unpenalised fit
+platt.fit(logit(score[fit]).reshape(-1, 1), y[fit])
+a, b = platt.coef_[0, 0], platt.intercept_[0]
+
+
+def calibrate(s):
+    """Turn black-box scores into calibrated probabilities."""
+    return expit(a * logit(s) + b)
+
+
+calibrated = calibrate(score)
+```
+
+The fit gives $a =$ `{python} f"{a:.2f}"` and $b =$ `{python} f"{b:.2f}"`.
+Because this is a simulation we know the right answer: the black box doubled
+the true log-odds and added 3, so undoing it takes $a = 0.5$ and $b = -1.5$.
+Platt scaling has recovered both closely, from scores and outcomes alone.
+
+@fig-platt-map shows the resulting correction: the curve that turns a score
+into a probability.
+
+```{python}
+#| label: fig-platt-map
+#| fig-cap: "The fitted correction, with the observed takeover rates it was fitted to."
+grid = np.linspace(0.001, 0.999, 400)
+fitted_groups = reliability_table(score[fit], y[fit], bins=20)
+
+fig = go.Figure()
+fig.add_scatter(x=fitted_groups["mean_score"], y=fitted_groups["observed_rate"],
+                mode="markers", name="observed rate (20 groups)",
+                marker={"color": COLORS[0], "size": 9})
+fig.add_scatter(x=grid, y=calibrate(grid), mode="lines", name="Platt correction",
+                line={"color": COLORS[1], "width": 2})
+fig.update_layout(xaxis_title="black-box score",
+                  yaxis_title="takeover probability",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+### Checking the result
+
+The reliability diagram is redrawn on the held-out episodes, before and after
+the correction.
+
+```{python}
+#| label: fig-reliability-after
+#| fig-cap: "Reliability on held-out episodes, before and after Platt scaling."
+after = reliability_table(calibrated[check], y[check])
+
+fig = go.Figure()
+fig.add_scatter(x=[0, 1], y=[0, 1], mode="lines", name="perfect calibration",
+                line={"color": NEUTRAL, "dash": "dash", "width": 1.5})
+fig.add_scatter(x=before["mean_score"], y=before["observed_rate"],
+                mode="lines+markers", name="black box",
+                line={"color": COLORS[0], "width": 2}, marker={"size": 9})
+fig.add_scatter(x=after["mean_score"], y=after["observed_rate"],
+                mode="lines+markers", name="after Platt scaling",
+                line={"color": COLORS[1], "width": 2}, marker={"size": 9})
+fig.update_layout(xaxis_title="average score in group",
+                  yaxis_title="observed takeover rate",
+                  xaxis_range=[0, 1], yaxis_range=[0, 1])
+show(fig)
+```
+
+After the correction the points sit close to the diagonal: a calibrated score of 0.3
+now means that about 30% of such episodes are takeovers.
+
+```{python}
+#| label: metrics
+#| include: false
+m = {
+    name: (roc_auc_score(y[check], s[check]),
+           brier_score_loss(y[check], s[check]),
+           log_loss(y[check], s[check]))
+    for name, s in [("before", score), ("after", calibrated)]
+}
+```
+
+|                         | Black box | After Platt scaling |
+|:------------------------|----------:|--------------------:|
+| ROC AUC (ranking)       | `{python} f"{m['before'][0]:.3f}"` | `{python} f"{m['after'][0]:.3f}"` |
+| Brier score             | `{python} f"{m['before'][1]:.3f}"` | `{python} f"{m['after'][1]:.3f}"` |
+| Log loss                | `{python} f"{m['before'][2]:.3f}"` | `{python} f"{m['after'][2]:.3f}"` |
+
+: Held-out episodes. For the Brier score and log loss, lower is better. {#tbl-platt}
+
+@tbl-platt confirms the point made in the first notebook. The AUC is
+identical, because the correction never changes the order of two episodes: the
+call-centre queue would be exactly the same. What has changed is the accuracy
+of the probabilities, which is what the Brier score and log loss measure.
+
+### What this needed, and what it ignored
+
+The whole procedure used two things: the scores of a set of episodes and their
+eventual outcomes. It did not need the model, its features or its training
+data, which is why it applies unchanged to any model.
+
+It also took several things for granted:
+
+- that takeovers are common enough to estimate rates easily;
+- that the distortion is a simple stretch and shift in log-odds, which Platt
+  scaling can undo exactly;
+- that the episodes used for fitting resemble the ones the correction will be
+  applied to.
+
+## Serving calibrated probabilities
+
+So far the correction has been applied to a table of scores after the fact. In
+production the model scores each episode as it happens, and the correction has
+to be applied at that moment, before anything acts on the score.
+
+The step itself is trivial: two numbers and a formula, which adds nothing
+measurable to the response time. What needs designing is everything around it:
+where the two numbers live, how they are kept up to date, and what the service
+hands back.
+
+```{dot}
+//| label: fig-serving
+//| fig-cap: "Calibration at serving time. The online path (top) applies the parameters; the offline loop (bottom) keeps them current."
+//| fig-width: 5.5
+//| fig-height: 2.6
+digraph serving {
+    rankdir=LR;
+    size="5.3,3";       // scale the drawing to fit the PDF text width
+    nodesep=0.35; ranksep=0.55;
+    fontname="Helvetica"; fontsize=11; fontcolor="#666666";
+    node [shape=box, style="rounded,filled", fillcolor="#eef4fc", color="#257de0",
+          fontname="Helvetica", fontsize=11, margin="0.14,0.08"];
+    edge [fontname="Helvetica", fontsize=10, color="#666666", fontcolor="#444444", arrowsize=0.7];
+
+    subgraph cluster_online {
+        label="Online: every episode"; labeljust=l; color="#cccccc"; style=rounded;
+        E [label="Episode"];
+        M [label="Black-box\nmodel"];
+        C [label="Calibrate"];
+        P [label="Policy"];
+        E -> M;
+        M -> C [label="raw score"];
+        C -> P [label="probability"];
+    }
+
+    subgraph cluster_offline {
+        label="Offline: on a schedule"; labeljust=l; color="#cccccc"; style=rounded;
+        node [fillcolor="#fdf1ea", color="#f47230"];
+        L [label="Score log", shape=cylinder];
+        O [label="Confirmed\noutcomes", shape=cylinder];
+        F [label="Refit a and b"];
+        V [label="Validate"];
+        S [label="Parameter\nstore", shape=cylinder];
+        L -> F; O -> F; F -> V; V -> S;
+    }
+
+    C -> L [style=dashed, constraint=false, label="scores,\nversions"];
+    S -> C [style=dashed, constraint=false, label="a, b"];
+}
+```
+
+### The calibrator is a small artifact of its own
+
+The fitted parameters are saved separately from the model, with their own
+version. They will be refitted far more often than the model is retrained,
+because the takeover rate drifts while the model stays the same. Keeping the
+two apart means a refresh is a parameter update, not a model release.
+
+Here the parameters fitted above are written out as they might sit in a
+parameter store. A real store would hold one entry per segment, for instance
+per channel. This example has a single entry.
+
+```{python}
+#| label: parameter-store
+import json
+
+parameter_store = json.dumps(
+    {
+        "calibrator_version": "2026-12",
+        "method": "platt",
+        "segments": {"default": {"a": round(a, 4), "b": round(b, 4)}},
+    },
+    indent=2,
+)
+print(parameter_store)
+```
+
+### The serving function
+
+At serving time the service loads those parameters and applies them to each raw
+score. Three details matter more than the formula.
+
+- **It returns both numbers.** The response carries the raw score as well as
+  the probability, with the version of the model and of the calibrator. The raw
+  score must be logged: the next calibrator is fitted on raw scores, and they
+  cannot be recovered from probabilities once the parameters have changed.
+- **It guards the edges.** A raw score of exactly 0 or 1 has infinite log-odds,
+  so scores are clipped slightly inside that range first.
+- **It falls back safely.** An episode from a segment with no parameters of its
+  own uses the default entry.
+
+```{python}
+#| label: serving
+from dataclasses import dataclass
+
+MODEL_VERSION = "ato-model-7"          # illustrative
+
+
+@dataclass(frozen=True)
+class Calibrator:
+    a: float
+    b: float
+
+    def __call__(self, raw_score: float) -> float:
+        s = min(max(raw_score, 1e-6), 1 - 1e-6)     # keep the log-odds finite
+        return float(expit(self.a * logit(s) + self.b))
+
+
+# Done once when the service starts, and again whenever the store changes.
+store = json.loads(parameter_store)
+calibrators = {name: Calibrator(**params) for name, params in store["segments"].items()}
+
+
+def serve(episode_id: str, raw_score: float, segment: str = "default") -> dict:
+    """What the scoring service returns for one episode."""
+    calibrator = calibrators.get(segment, calibrators["default"])
+    return {
+        "episode_id": episode_id,
+        "raw_score": raw_score,
+        "ato_probability": round(calibrator(raw_score), 4),
+        "model_version": MODEL_VERSION,
+        "calibrator_version": store["calibrator_version"],
+    }
+
+
+print(json.dumps(serve("ep-001", raw_score=0.93), indent=2))
+```
+
+### Policies read the probability
+
+Everything downstream is written against the probability, never the raw score.
+The thresholds below are illustrative, but the point is general: a rule such as
+"ask for a call above 20%" keeps its meaning when the model is retrained,
+because the new model ships with a calibrator of its own.
+
+```{python}
+#| label: policy
+def policy(ato_probability: float) -> str:
+    if ato_probability >= 0.50:
+        return "lock the account"
+    if ato_probability >= 0.20:
+        return "ask the customer to call"
+    if ato_probability >= 0.05:
+        return "send a one-time code"
+    return "continue"
+
+
+responses = [serve(f"ep-{i:03d}", raw) for i, raw in enumerate([0.02, 0.40, 0.80, 0.93, 0.999], 1)]
+```
+
+| Episode | Raw score | ATO probability | Action |
+|:--------|----------:|----------------:|:-------|
+| `{python} responses[0]["episode_id"]` | `{python} responses[0]["raw_score"]` | `{python} f'{responses[0]["ato_probability"]:.3f}'` | `{python} policy(responses[0]["ato_probability"])` |
+| `{python} responses[1]["episode_id"]` | `{python} responses[1]["raw_score"]` | `{python} f'{responses[1]["ato_probability"]:.3f}'` | `{python} policy(responses[1]["ato_probability"])` |
+| `{python} responses[2]["episode_id"]` | `{python} responses[2]["raw_score"]` | `{python} f'{responses[2]["ato_probability"]:.3f}'` | `{python} policy(responses[2]["ato_probability"])` |
+| `{python} responses[3]["episode_id"]` | `{python} responses[3]["raw_score"]` | `{python} f'{responses[3]["ato_probability"]:.3f}'` | `{python} policy(responses[3]["ato_probability"])` |
+| `{python} responses[4]["episode_id"]` | `{python} responses[4]["raw_score"]` | `{python} f'{responses[4]["ato_probability"]:.3f}'` | `{python} policy(responses[4]["ato_probability"])` |
+
+: Five episodes as served. A raw score of 0.80 corresponds to a takeover probability under a third. {#tbl-served}
+
+### Keeping the parameters current
+
+The offline loop in @fig-serving runs on a schedule, or when monitoring raises
+an alert.
+
+1. **Log** every raw score with its episode, segment and versions.
+2. **Join** the log with confirmed outcomes once they have matured. Takeovers
+   are often reported weeks after the event, so the most recent period cannot
+   be used yet.
+3. **Refit** $a$ and $b$ on a recent window, exactly as in the previous
+   section.
+4. **Validate** before publishing: check the reliability diagram on held-out
+   episodes, and replay recent traffic to see how many episodes would cross
+   each threshold. New parameters change the number of customers asked to
+   call, and the call centre needs to know in advance.
+5. **Publish** to the parameter store, which the service reloads without being
+   redeployed.
+
+### Monitoring
+
+A calibrated score makes one check very simple: over any period, the sum of the
+probabilities served should match the number of takeovers eventually confirmed.
+
+```{python}
+#| label: monitoring
+#| include: false
+observed = int(y[check].sum())
+expected_calibrated = calibrated[check].sum()
+expected_raw = score[check].sum()
+```
+
+On the held-out episodes of the simulation there were
+`{python} f"{observed:,}"` takeovers. The calibrated probabilities sum to
+`{python} f"{expected_calibrated:,.0f}"`; the raw scores sum to
+`{python} f"{expected_raw:,.0f}"`. Tracked over time and by segment, a growing
+gap between expected and observed is the signal that the parameters are stale.
+
+### Two traps
+
+**Interventions hide outcomes.** If an episode is blocked outright, we may never
+learn whether it was a takeover. Asking the customer to call is better in this
+respect, because the verification call produces an answer. A calibrator fitted
+only on episodes that were allowed to proceed is fitted on a biased sample.
+
+**Recalibration moves volumes.** Thresholds are fixed in probability, so new
+parameters change how many episodes cross them. This is intended, since the
+thresholds now mean what they say, but operations will experience it as a
+change in workload.
+
+## What comes next
+
+This notebook assumed a black box that returns one score per episode, a
+distortion that Platt scaling can undo exactly, and decisions taken at a few
+fixed thresholds. The next notebook,
+[The full score range and a transformer model](04-calibration-transformer.qmd),
+drops each of these in turn.

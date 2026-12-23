@@ -1,0 +1,879 @@
+---
+title: "Calibration 3: the full score range and a transformer model"
+description: "Expected-value decisions across the whole score range, flexible calibration, per-channel data, and a model that scores every event."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+```{python}
+#| label: setup
+#| include: false
+import numpy as np
+import plotly.graph_objects as go
+from scipy.special import expit
+from sklearn.linear_model import LogisticRegression
+
+from classifiers import COLORS, logit, show
+
+MODEL_VERSION = "ato-model-7"          # illustrative
+```
+
+The [previous notebook](03-calibration-platt.qmd) calibrated a black-box
+account takeover (ATO) model with Platt scaling and served the result. It
+assumed a distortion that Platt scaling can undo exactly, and a model that
+returns one score per episode. This notebook drops both assumptions. It first
+asks where on the score range decisions are actually taken, then which
+calibration methods that calls for, and finally what changes when the model is
+a transformer that scores every event.
+
+## Where on the score range are decisions taken?
+
+The model and the decisions are built by two teams.
+
+- The **training team** builds the model. It answers to model governance,
+  which judges the model on ranking metrics such as ROC AUC over the whole
+  range of scores.
+- The **decision engines team** turns scores into actions. It builds an
+  economic optimisation under real-world constraints: the loss a takeover
+  would cause, the cost of friction, and the cost of customers abandoning.
+
+A natural first thought is that the decision engines team only needs accurate
+probabilities in a narrow band of the score, around its threshold, and that
+calibration could concentrate there. That holds for a rule with one fixed
+threshold, such as the call-centre queue. It does not hold for decisions based
+on expected value, and those are the reason for wanting probabilities in the
+first place.
+
+### The break-even probability depends on the amount
+
+Interrupting an episode is worthwhile when the loss it is expected to prevent
+exceeds the cost it is expected to impose on a genuine customer:
+
+$$
+p \cdot L \;>\; (1 - p) \cdot (c_{\text{friction}} + c_{\text{abandon}})
+$$
+
+where $p$ is the takeover probability, $L$ the loss if the takeover succeeds,
+$c_{\text{friction}}$ the cost of putting a genuine customer through the
+intervention, and $c_{\text{abandon}}$ the expected value lost when some of
+those customers give up. The break-even probability is
+
+$$
+p^* = \frac{c_{\text{friction}} + c_{\text{abandon}}}{c_{\text{friction}} + c_{\text{abandon}} + L}.
+$$
+
+The loss $L$ is different for every episode, and can change within an episode
+as the customer moves from browsing to a small payment to a large transfer. So
+there is not one threshold but one per amount. With an illustrative cost of
+\$5 for friction and abandonment together:
+
+```{python}
+#| label: break-even
+#| include: false
+COST = 5.0                                  # friction plus abandonment, illustrative
+
+
+def break_even(amount):
+    return COST / (COST + amount)
+```
+
+| Amount at risk | Break-even probability |
+|---------------:|-----------------------:|
+| \$50           | `{python} f"{break_even(50):.1%}"` |
+| \$500          | `{python} f"{break_even(500):.1%}"` |
+| \$5,000        | `{python} f"{break_even(5_000):.2%}"` |
+| \$50,000       | `{python} f"{break_even(50_000):.2%}"` |
+
+: Break-even probability by amount at risk. {#tbl-break-even}
+
+Two things follow from @tbl-break-even.
+
+- **Decisions fall across the whole range.** The probabilities that matter
+  span three orders of magnitude, and which one applies to an episode depends
+  on what the customer does next. There is no narrow operating range to
+  calibrate for.
+- **Accuracy is needed in relative terms.** Expected loss is probability times
+  amount, so reporting 0.2% where the truth is 0.1% doubles it. An error of a
+  tenth of a percentage point is negligible at 30% and decisive at 0.1%, and
+  most of the large amounts are decided at low probabilities.
+
+### A black box whose distortion bends
+
+Platt scaling assumes the distortion is a straight line in log-odds. In the
+previous notebook's example it was, by construction. Here the black box is given a more
+realistic flaw: it is accurate for ordinary episodes and increasingly
+over-confident for suspicious ones. In log-odds its distortion is a curve.
+
+Takeovers are also rarer than before, about one episode in fifty. That is
+still far more than in real traffic, but it puts enough episodes at low
+probabilities to study them. Each episode also has an amount at risk.
+
+```{python}
+#| label: bent-simulate
+rng = np.random.default_rng(1)
+n_bent = 2_000_000
+
+bent_log_odds = rng.normal(-5.5, 2.0, n_bent)
+bent_truth = expit(bent_log_odds)
+bent_y = rng.binomial(1, bent_truth)
+
+# Accurate at the bottom, over-confident higher up. Clipped to keep the log-odds finite.
+bent_x = np.clip(bent_log_odds + 3 * np.logaddexp(0, bent_log_odds + 3), logit(1e-6), -logit(1e-6))
+bent_score = expit(bent_x)
+
+amount = rng.lognormal(np.log(300), 1.5, n_bent)     # dollars at risk, median 300
+
+bent_fit = np.arange(n_bent) < n_bent // 2
+bent_check = ~bent_fit
+```
+
+Of the `{python} f"{n_bent:,}"` simulated episodes,
+`{python} f"{bent_y.mean():.1%}"` are takeovers, while the average raw score is
+`{python} f"{bent_score.mean():.2f}"`. Amounts at risk run from about
+\$`{python} f"{np.percentile(amount, 5):,.0f}"` to
+\$`{python} f"{np.percentile(amount, 95):,.0f}"` for nine episodes in ten.
+
+### A straight line over the whole range
+
+A Platt correction is fitted on half the episodes, as in the previous notebook.
+
+```{python}
+#| label: bent-platt
+import pandas as pd
+
+bent_platt = LogisticRegression(C=np.inf).fit(bent_x[bent_fit].reshape(-1, 1), bent_y[bent_fit])
+platt_p = bent_platt.predict_proba(bent_x.reshape(-1, 1))[:, 1]
+
+
+def log_odds_figure(curves):
+    """Observed takeover rates against the raw score, in log-odds, with fitted corrections."""
+    edges = np.arange(-14.0, 14.5, 0.75)
+    binned = (
+        pd.DataFrame({"x": bent_x[bent_fit], "y": bent_y[bent_fit]})
+        .assign(bin=lambda d: pd.cut(d["x"], edges))
+        .groupby("bin", observed=True)
+        .agg(x=("x", "mean"), rate=("y", "mean"), n=("y", "size"), hits=("y", "sum"))
+        .query("hits >= 20 and rate < 1")
+    )
+    line_x = np.linspace(binned["x"].min() - 0.5, binned["x"].max() + 0.5, 400)
+    x_ticks = [0.0001, 0.01, 0.5, 0.99, 0.9999]
+    y_ticks = [0.0001, 0.001, 0.01, 0.1, 0.5, 0.9]
+
+    fig = go.Figure()
+    for name, colour, predict in curves:
+        fig.add_scatter(x=line_x, y=logit(np.clip(predict(line_x), 1e-5, 1 - 1e-5)), mode="lines",
+                        name=name, line={"color": colour, "width": 2})
+    fig.add_scatter(x=binned["x"], y=logit(binned["rate"]), mode="markers",
+                    name="observed", marker={"color": "#333333", "size": 8})
+    fig.update_layout(
+        xaxis={"title": "raw score (log-odds scale)", "tickvals": logit(np.array(x_ticks)),
+               "ticktext": [str(t) for t in x_ticks]},
+        yaxis={"title": "takeover rate (log-odds scale)", "tickvals": logit(np.array(y_ticks)),
+               "ticktext": [f"{100 * t:g}%" for t in y_ticks]},
+    )
+    return fig
+```
+
+```{python}
+#| label: fig-bent-platt
+#| fig-cap: "Observed takeover rates against the raw score, both on log-odds scales, with the Platt correction."
+platt_curve = ("Platt scaling", COLORS[0],
+               lambda x: bent_platt.predict_proba(x.reshape(-1, 1))[:, 1])
+show(log_odds_figure([platt_curve]))
+```
+
+On these axes a Platt correction is a straight line, and the observed rates
+follow a curve. The line is a compromise: it crosses the curve twice, and is
+wrong on either side of each crossing.
+
+```{python}
+#| label: bent-platt-numbers
+#| include: false
+def near(p, width=0.1):
+    """Held-out episodes whose true probability is close to p."""
+    return bent_check & (np.abs(np.log(bent_truth / p)) < width)
+
+
+low, mid = near(0.001), near(0.03)
+```
+
+The simulation knows each episode's true probability, so the error can be read
+directly. For held-out episodes whose true probability is about 0.1%, Platt
+scaling reports `{python} f"{platt_p[low].mean():.2%}"` on average, which is
+`{python} f"{platt_p[low].mean() / bent_truth[low].mean():.1f}"` times too
+high. Around 3% it reports `{python} f"{platt_p[mid].mean():.1%}"`, which is
+too low. In percentage points both errors look small. In expected loss they
+are not.
+
+## Calibration methods for the full range
+
+Platt scaling is the simplest of a family of methods. The others exist to
+follow a correction curve that bends, which is the situation here.
+
+| Method | What it is | Role in this design |
+|:-------|:-----------|:--------------------|
+| Platt scaling | A straight line in log-odds: slope and intercept | Enough when the distortion is a straight line; the first thing to try |
+| Temperature scaling | Platt scaling with the intercept fixed at zero | Not suitable: the intercept is what tracks the takeover rate |
+| Beta calibration | Platt scaling with a third parameter, for distortions that differ at the two ends | A modest step up when one line is not quite enough |
+| Spline calibration | Platt scaling with the straight line replaced by a smooth curve | The correction to serve when the distortion bends |
+| Isotonic regression | Any increasing step function, with no assumed shape | An independent check on the curve |
+| Binning | The observed rate in each band of scores | The reliability diagram itself |
+
+: The main calibration methods and their role in this design. {#tbl-methods}
+
+### Two flexible corrections
+
+**Spline calibration** keeps the form of Platt scaling and relaxes one
+assumption. The calibrated probability is
+
+$$
+p = \sigma\bigl(f(\ell) + b\bigr),
+$$
+
+where $\ell$ is the log-odds of the raw score, as in Platt scaling, and $f$ is a smooth
+curve built from a handful of fitted coefficients. When $f$ is a straight line
+this is Platt scaling. The fit is still a logistic regression.
+
+**Isotonic regression** assumes only that a higher score never means a lower
+probability, and fits the best increasing step function.
+
+```{python}
+#| label: bent-flexible
+from sklearn.isotonic import IsotonicRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import SplineTransformer
+
+
+KNOT_PERCENTILES = [0.5, 10, 30, 50, 70, 85, 95, 99.5]   # of the raw scores, in log-odds
+
+
+def fit_spline(x, outcome):
+    """Spline calibration: a logistic regression on a smooth curve of the log-odds."""
+    knots = np.percentile(x, KNOT_PERCENTILES).reshape(-1, 1)
+    curve = SplineTransformer(knots=knots, degree=3, extrapolation="linear", include_bias=False)
+    # A tight tolerance matters: a loosely converged fit is wrong at the rare, low-score end.
+    logistic = LogisticRegression(C=np.inf, solver="newton-cholesky", tol=1e-8, max_iter=1000)
+    return make_pipeline(curve, logistic).fit(x.reshape(-1, 1), outcome)
+
+
+bent_spline = fit_spline(bent_x[bent_fit], bent_y[bent_fit])
+bent_isotonic = IsotonicRegression(out_of_bounds="clip").fit(bent_x[bent_fit], bent_y[bent_fit])
+
+spline_p = bent_spline.predict_proba(bent_x.reshape(-1, 1))[:, 1]
+isotonic_p = bent_isotonic.predict(bent_x)
+```
+
+```{python}
+#| label: fig-bent-flexible
+#| fig-cap: "The same observed rates with all three corrections."
+show(log_odds_figure([
+    platt_curve,
+    ("isotonic regression", COLORS[2], bent_isotonic.predict),
+    ("spline calibration", COLORS[1], lambda x: bent_spline.predict_proba(x.reshape(-1, 1))[:, 1]),
+]))
+```
+
+Both flexible corrections follow the observed rates through the bend.
+@tbl-bands checks them on held-out episodes, grouped by true probability so
+that each group corresponds to a range of amounts in @tbl-break-even.
+
+```{python}
+#| label: bent-bands
+#| include: false
+band_edges = [0, 0.001, 0.01, 0.1, 1.0]
+bands = (
+    pd.DataFrame({
+        "band": pd.cut(bent_truth[bent_check], band_edges, labels=False),
+        "observed": bent_y[bent_check],
+        "platt": platt_p[bent_check],
+        "spline": spline_p[bent_check],
+        "isotonic": isotonic_p[bent_check],
+    })
+    .groupby("band")
+    .sum()
+)
+
+
+def band_cell(row, column):
+    return f"{bands.loc[row, column]:,.0f}"
+```
+
+| True probability | Observed | Platt | Spline | Isotonic |
+|:-----------------|---------:|--------------:|-------------------:|--------------------:|
+| Below 0.1%       | `{python} band_cell(0, "observed")` | `{python} band_cell(0, "platt")` | `{python} band_cell(0, "spline")` | `{python} band_cell(0, "isotonic")` |
+| 0.1% to 1%       | `{python} band_cell(1, "observed")` | `{python} band_cell(1, "platt")` | `{python} band_cell(1, "spline")` | `{python} band_cell(1, "isotonic")` |
+| 1% to 10%        | `{python} band_cell(2, "observed")` | `{python} band_cell(2, "platt")` | `{python} band_cell(2, "spline")` | `{python} band_cell(2, "isotonic")` |
+| Above 10%        | `{python} band_cell(3, "observed")` | `{python} band_cell(3, "platt")` | `{python} band_cell(3, "spline")` | `{python} band_cell(3, "isotonic")` |
+
+: Takeovers observed on held-out episodes, and the number each correction expects (the sum of its probabilities). {#tbl-bands}
+
+### What the difference costs
+
+The decision engines team's measure is money, so the corrections are compared
+on the decisions they produce. Each held-out episode is interrupted when the
+probability it is given exceeds the break-even for its amount. An interrupted
+genuine customer costs \$`{python} f"{COST:.0f}"`; an interrupted takeover is
+stopped; a takeover that is not interrupted costs its amount. Costs are
+averaged using the true probabilities, which the simulation knows, so that the
+comparison does not depend on which few large takeovers happened to occur.
+
+```{python}
+#| label: bent-cost
+def decision_cost(p, truth, amounts):
+    """Expected dollars per 1,000 episodes, and the share of episodes interrupted."""
+    interrupt = p > break_even(amounts)
+    cost = np.where(interrupt, (1 - truth) * COST, truth * amounts)
+    return 1000 * cost.mean(), interrupt.mean()
+
+
+costs = {
+    name: decision_cost(p[bent_check], bent_truth[bent_check], amount[bent_check])
+    for name, p in [("truth", bent_truth), ("raw", bent_score), ("platt", platt_p),
+                    ("spline", spline_p), ("isotonic", isotonic_p)]
+}
+```
+
+```{python}
+#| label: bent-cost-cells
+#| include: false
+def cost_row(name):
+    total, share = costs[name]
+    return f"{total:,.0f}", f"{total - costs['truth'][0]:,.0f}", f"{share:.1%}"
+```
+
+| Probabilities from | Cost per 1,000 episodes (\$) | Above the true probabilities (\$) | Episodes interrupted |
+|:-------------------|-----------------------------:|----------------------------------:|---------------------:|
+| The true probabilities | `{python} cost_row("truth")[0]` | `{python} cost_row("truth")[1]` | `{python} cost_row("truth")[2]` |
+| Spline calibration     | `{python} cost_row("spline")[0]` | `{python} cost_row("spline")[1]` | `{python} cost_row("spline")[2]` |
+| Isotonic regression    | `{python} cost_row("isotonic")[0]` | `{python} cost_row("isotonic")[1]` | `{python} cost_row("isotonic")[2]` |
+| Platt scaling          | `{python} cost_row("platt")[0]` | `{python} cost_row("platt")[1]` | `{python} cost_row("platt")[2]` |
+| The raw score          | `{python} cost_row("raw")[0]` | `{python} cost_row("raw")[1]` | `{python} cost_row("raw")[2]` |
+
+: Cost of the decisions each set of probabilities produces, on held-out episodes. The first row cannot be achieved in practice; it is the floor. {#tbl-cost}
+
+In @tbl-cost the two flexible corrections come close to the floor. Platt
+scaling does no better than the raw score. It repairs the total and the high
+probabilities, as @tbl-bands shows, but it overstates the low probabilities at
+which the large amounts are decided, where this black box happened to be
+accurate already. It interrupts noticeably more customers than it should.
+
+### Which one to serve
+
+The spline correction is the better thing to put in the parameter store.
+
+- It is a short list of numbers that can be read, versioned and audited, like
+  the two numbers of Platt scaling.
+- It is smooth, so two nearly identical scores never receive very different
+  probabilities. The steps of isotonic regression can do that, and at the ends
+  of the range they rest on very few episodes.
+- It has an intercept $b$ separate from its shape $f$. That matters for the
+  next two sections: the shape can be shared and kept, while the intercept is
+  refitted.
+
+Isotonic regression keeps the role of an independent check. If the two
+disagree somewhere, the spline has too few coefficients there or the data is
+too thin.
+
+```{python}
+#| label: spline-entry
+import json
+
+curve_step, logistic_step = bent_spline.steps[0][1], bent_spline.steps[1][1]
+print(json.dumps(
+    {
+        "calibrator_version": "2026-12",
+        "fitted_on_model": MODEL_VERSION,
+        "method": "spline",
+        "knots_log_odds": [round(float(k), 2) for k in curve_step.bsplines_[0].t[3:-3]],
+        "coefficients": [round(float(c), 3) for c in logistic_step.coef_[0]],
+        "intercept": round(float(logistic_step.intercept_[0]), 4),
+    },
+    indent=2,
+))
+```
+
+## How much data does a channel need?
+
+A curve fitted over the whole range needs takeovers at every level of score,
+including the low scores where they are rarest. One channel on its own may not
+have enough. The form of the spline correction suggests a way round this: take
+the shape $f$ from a fit on all the data, and fit only the intercept $b$ on
+the channel.
+
+The experiment below builds a channel whose takeover odds are a third of the
+overall figure at every score, and repeatedly draws samples of a given size
+from it. Each sample is used in three ways:
+
+- **spline alone**: a full spline correction fitted on the sample;
+- **isotonic alone**: isotonic regression fitted on the sample;
+- **shared shape, own level**: the shape from the full-range fit above, with
+  only the intercept fitted on the sample.
+
+Each is scored as in @tbl-cost, by the cost of its decisions above the cost
+achieved with the true probabilities.
+
+```{python}
+#| label: channel-experiment
+from scipy.optimize import brentq
+
+ODDS_FACTOR = 1 / 3
+sampler = np.random.default_rng(2)
+
+# Dropping two takeovers in three divides the odds by three at every score.
+in_channel = (bent_y == 0) | (sampler.random(n_bent) < ODDS_FACTOR)
+pool = np.flatnonzero(bent_fit & in_channel)
+held = np.flatnonzero(bent_check & in_channel)
+
+held_truth, held_amount = expit(bent_log_odds[held] + np.log(ODDS_FACTOR)), amount[held]
+held_shape = bent_spline.decision_function(bent_x[held].reshape(-1, 1))
+floor = decision_cost(held_truth, held_truth, held_amount)[0]
+
+
+def excess(p):
+    return decision_cost(p, held_truth, held_amount)[0] - floor
+
+
+unadjusted = excess(expit(held_shape))
+
+sizes, repeats = [5_000, 20_000, 50_000, 200_000], 40
+results = {}
+for size in sizes:
+    runs = {"spline": [], "isotonic": [], "level": []}
+    levels, takeovers = [], []
+    for _ in range(repeats):
+        pick = sampler.choice(pool, size, replace=False)
+        x, outcome = bent_x[pick], bent_y[pick]
+        takeovers.append(outcome.sum())
+
+        runs["spline"].append(excess(fit_spline(x, outcome).predict_proba(bent_x[held].reshape(-1, 1))[:, 1]))
+        runs["isotonic"].append(
+            excess(IsotonicRegression(out_of_bounds="clip").fit(x, outcome).predict(bent_x[held]))
+        )
+
+        # Own level: the intercept shift that makes expected takeovers match the sample's.
+        shape = bent_spline.decision_function(x.reshape(-1, 1))
+        shift = brentq(lambda b: expit(shape + b).sum() - outcome.sum(), -20, 20)
+        runs["level"].append(excess(expit(held_shape + shift)))
+        levels.append(np.exp(shift))
+    results[size] = {
+        "excess": {k: np.mean(v) for k, v in runs.items()},
+        "takeovers": np.mean(takeovers),
+        "level": np.percentile(levels, [2.5, 97.5]),
+    }
+```
+
+```{python}
+#| label: fig-channel
+#| fig-cap: "Excess cost of three corrections fitted on one channel, by the number of episodes used."
+labels = {"spline": "spline alone", "isotonic": "isotonic alone", "level": "shared shape, own level"}
+
+fig = go.Figure()
+for colour, key in zip([COLORS[1], COLORS[2], COLORS[0]], labels):
+    fig.add_scatter(x=sizes, y=[results[n]["excess"][key] for n in sizes],
+                    mode="lines+markers", name=labels[key],
+                    line={"color": colour, "width": 2}, marker={"size": 9})
+fig.update_layout(
+    xaxis={"title": "episodes used for the fit", "type": "log", "tickvals": sizes,
+           "ticktext": [f"{n:,}" for n in sizes]},
+    yaxis={"title": "cost above the true probabilities ($ per 1,000 episodes)",
+           "rangemode": "tozero"},
+)
+show(fig)
+```
+
+@fig-channel shows three things.
+
+- **Doing nothing is the most expensive option.** Applying the full-range
+  correction to this channel without adjustment costs
+  \$`{python} f"{unadjusted:,.0f}"` per 1,000 episodes above the floor, more
+  than any of the fitted corrections at any sample size.
+- **A flexible correction fitted on little data is poor.** With
+  `{python} f"{sizes[0]:,}"` episodes, containing about
+  `{python} f"{results[sizes[0]]['takeovers']:.0f}"` takeovers, the spline
+  fitted alone costs \$`{python} f"{results[sizes[0]]['excess']['spline']:,.0f}"`
+  above the floor and isotonic regression
+  \$`{python} f"{results[sizes[0]]['excess']['isotonic']:,.0f}"`.
+- **Fitting only the level is the cheapest at every size tried.** With the same
+  `{python} f"{sizes[0]:,}"` episodes it costs
+  \$`{python} f"{results[sizes[0]]['excess']['level']:,.0f}"`. One number can
+  be estimated from a few dozen takeovers; a whole curve cannot.
+
+### How sure is the level?
+
+The decision engine compares a calibrated probability with a break-even
+probability, and a fitted correction never states its own precision. The same
+experiment supplies it. The true level of this channel is
+`{python} f"{ODDS_FACTOR:.2f}"` times the overall odds; the table gives the
+spread of the fitted value.
+
+| Episodes used | Takeovers among them | Fitted level, 95% of fits |
+|--------------:|---------------------:|:-------------------------:|
+| `{python} f"{sizes[0]:,}"` | `{python} f"{results[sizes[0]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[0]]['level'][0]:.2f} to {results[sizes[0]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[1]:,}"` | `{python} f"{results[sizes[1]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[1]]['level'][0]:.2f} to {results[sizes[1]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[2]:,}"` | `{python} f"{results[sizes[2]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[2]]['level'][0]:.2f} to {results[sizes[2]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[3]:,}"` | `{python} f"{results[sizes[3]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[3]]['level'][0]:.2f} to {results[sizes[3]]['level'][1]:.2f}"` |
+
+: Spread of the fitted level of the channel across repeated samples. {#tbl-level}
+
+Three points follow from @tbl-level.
+
+- **Precision is set by the number of takeovers, not the number of episodes.**
+  The relative error of the level shrinks roughly as one over the square root
+  of the number of takeovers: about 100 takeovers give it to within 20%, and
+  about 400 to within 10%.
+- **The error is the same in relative terms at every score.** An error in the
+  level multiplies the odds everywhere by the same factor. A level known to
+  within 20% therefore means that an episode close to its break-even, at any
+  amount, cannot be confidently placed on one side or the other.
+- **The interval belongs in the parameter store.** Published with each entry,
+  it tells the decision engine how much weight a probability can bear.
+
+In production the interval is obtained by refitting on resampled copies of the
+calibration data, since fresh samples are not available.
+
+### When the shape must be refitted too
+
+Sharing the shape assumes the channel differs from the rest only in level.
+That is exactly true in this experiment, by construction, and it will not be
+exactly true in practice. Where a channel has enough takeovers across the
+range, a spline fitted on that channel alone is the check: if it departs from
+the shared shape by more than its own uncertainty, the channel needs its own
+curve.
+
+## Transformer architecture
+
+Everything so far has treated the model as a black box that returns one score
+for an episode. That assumption has to be dropped when the model is a
+transformer reading the episode event by event. Calibration still does not
+need the weights. It does need to know how the model is trained and how it
+emits scores, because both change what is being calibrated.
+
+### What is different
+
+**The model scores after every event.** A transformer reads the sequence of
+events and can return a score after each one, using everything seen so far. An
+episode no longer has a score. It has a trajectory of scores, one per event,
+and they are strongly correlated with each other.
+
+**A decision can be placed at any event.** This is a large part of why the
+architecture is being adopted. If every score along the trajectory is a
+probability, where to intervene becomes a late design choice: expected loss is
+the probability at that event times the amount at risk at that event. A
+calibration that only works at decision points fixed in advance would throw
+that away.
+
+**The training loss already pushes towards probabilities.** The classification
+head is normally a linear layer and a sigmoid, trained with log loss at every
+position. Log loss is minimised only by the true probability, so on its
+training data the model tends to be roughly calibrated, at each position. That
+is a better starting point than an arbitrary black box.
+
+**It is still not enough.** Several things separate that starting point from a
+probability the decision engine can use:
+
+- large networks become over-confident on data they were not trained on;
+- downsampling genuine episodes, class weights and losses such as focal loss
+  change what the training minimises;
+- label smoothing, dropout and early stopping move the scores in ways that are
+  hard to predict;
+- the takeover rate of the training period is fixed into the output;
+- being calibrated on average does not make a score calibrated for each
+  channel.
+
+So the external correction stays. What changes is what it has to be a function
+of.
+
+### The score may not mean the same thing at every event
+
+A score of 0.9 after three events and a score of 0.9 after thirty need not
+correspond to the same takeover rate, because the model's distortion can
+depend on how much it has seen. This is the channel problem again, with
+position in place of channel. A correction that is a function of the score
+alone returns one number for both, and no such function can be right for both,
+however flexible its shape. Isotonic regression does not help here: it adapts
+to any shape, but it is still a function of the score alone.
+
+A correction fitted on scores pooled from all positions can also look sound
+while being wrong at each position, because errors in opposite directions
+cancel in the pooled reliability diagram.
+
+The remedy is the one used for channels. The spline correction is given
+position as a second input:
+
+$$
+p = \sigma\bigl(f(\ell) + b(t)\bigr),
+$$
+
+where $t$ measures how far into the episode the score was produced and $b(t)$
+is a smooth function with a few coefficients. The shape $f$ is shared across
+positions and the level follows the position. If the shape itself changes with
+position, an interaction between $\ell$ and $t$ lets the curve tilt. Either
+way it remains one logistic regression, and it returns a probability at any
+event.
+
+Whether any of this is needed is an empirical question, and the check is
+cheap: draw the reliability of the pooled correction separately for a few
+bands of position, for instance events 1 to 3, 4 to 10, and later. If every
+band lies on the diagonal, position can be left out. If the bands differ only
+in height, a level term is enough. This notebook does not simulate a
+transformer, so it cannot say which case applies to a given model.
+
+### The design decisions
+
+The two tables below list what has to be decided: first what the correction
+is fitted on and applied to, then what has to be in place around it. The third
+column is the choice this notebook would start from, not a finding.
+
+| Decision | Why it arises | Starting choice |
+|:---------|:--------------|:----------------|
+| What one row of calibration data is | Scores within an episode are correlated; using all of them lets long episodes dominate and makes the fit look more certain than it is | One event drawn at random per episode |
+| What outcome an event is labelled with | The label belongs to the episode, the score to an event | Whether the episode turns out to be a takeover, so the probability means "given what has been seen so far" |
+| Whether position enters the correction | The distortion may change as context accumulates | Check by band of position first; add a level term, then an interaction, only if the check requires it |
+| How position is measured | Event count, elapsed time and stage of the journey are all candidates | Whichever separates the reliability curves most clearly |
+| Whether decision points are fixed in advance | Fixing them makes fitting simple and the design rigid | Not fixed: calibrate so that any event can carry a decision |
+| How rules that depend on the path are handled | "Act the first time the score exceeds a threshold" selects moments when the score has just risen | Check calibration at first crossing on logged trajectories; add the running maximum as an input if the gap matters |
+| Which calibrator applies when the episode changes channel | An episode can move from the app to the phone | The channel of the current event |
+: Design decisions: what is calibrated. {#tbl-transformer-decisions}
+
+| Decision | Why it arises | Starting choice |
+|:---------|:--------------|:----------------|
+| What is logged | A later decision point can only be calibrated from scores that were kept | Every score, with episode, event index, time, channel and model version |
+| What happens to scores after an intervention | Once the engine has stepped in, the rest of the episode is not the one the model was scoring | Excluded from the fit |
+| How a new model version gets its calibrators | It has no production scores yet | The new model is run over recent event histories before launch |
+| What the training loss and sampling are | They determine how far the raw score starts from a probability | Log loss at every position; any resampling documented with its rate; no focal loss or label smoothing without telling the decision engines team |
+| How calibration is monitored | Drift can be confined to early or late positions | Expected against observed takeovers by channel and by band of position |
+
+: Design decisions: what has to be in place. {#tbl-transformer-support}
+
+### Rules that depend on the path
+
+One row of @tbl-transformer-decisions deserves a caution. If the model's output were the true
+probability given everything seen so far, it would remain calibrated under any
+rule for choosing when to act, including "the first time it exceeds a
+threshold". A corrected score has a weaker property: it is calibrated given
+the score and the position, not given the whole history. At a moment selected
+because the score has just crossed a threshold, it will tend to overstate the
+risk, since the selection favours upward noise. How large the effect is
+depends on how noisy the trajectories are, and it has to be measured on logged
+scores.
+
+### What this costs in data and computation
+
+The fit itself stays small. The correction has a handful of coefficients, and
+after taking one event per episode, all the takeovers and a sample of the
+genuine episodes (with the intercept adjusted for the sampling rate), it is a
+logistic regression on a table of modest size.
+
+The costs are elsewhere:
+
+- **Logging.** One small row per event scored: identifiers, position, time,
+  channel, version and score. The event features are not needed.
+- **Joining scores to outcomes.** A routine batch job, run once the outcomes
+  have matured.
+- **Scoring history with a new model.** This is the expensive item, and it
+  grows with a per-event model: every event of every recent episode has to be
+  scored before the new model can be given calibrators.
+
+None of this uses the training data. A calibration fitted on episodes the
+model was trained on would inherit the model's over-confidence on them.
+
+### Who decides
+
+| Decision | Owner |
+|:---------|:------|
+| Training loss, sampling and regularisation | Training team |
+| Scoring recent history with a new model | Training team |
+| Logging every score in production | Serving platform |
+| Rows, labels and inputs of the correction | Decision engines team |
+| Where in the episode decisions are placed | Decision engines team |
+| Checks by position and at first crossing | Decision engines team |
+
+: Ownership of the decisions in @tbl-transformer-decisions and @tbl-transformer-support. {#tbl-transformer-owners}
+
+The division of work is unchanged. The training team's choices set how far the
+raw score starts from a probability, and the decision engines team's
+correction covers the remaining distance. What the transformer adds is a
+second thing, besides the channel, that the correction may have to depend on,
+and a logging requirement that has to be met before anything else can be done.
+
+## Should calibration live inside the model?
+
+With the two teams and their obligations as described, the question has a
+definite answer: calibration lives outside the model, as a serving-time step
+owned by the decision engines team. This section sets out why, and what each
+team owes the other.
+
+### What each team is accountable for
+
+|                 | Training team | Decision engines team |
+|:----------------|:--------------|:----------------------|
+| Answers to      | Model governance | The economics of each decision |
+| Judged on       | Ranking metrics (ROC AUC) over the full score range | Losses prevented, cost of friction, cost of abandonment |
+| Knows amounts at risk and intervention costs | No | Yes |
+| Changes on      | The retraining and validation cycle | Whenever takeover rates or costs move |
+
+: The two teams. {#tbl-teams}
+
+### The decision engines team needs probabilities
+
+The decision engines team's optimisation compares each probability with a
+break-even set by money, as described above. The probability must therefore be
+real, and accurate in relative terms wherever a break-even can fall, which is
+most of the range. @tbl-cost showed what is at stake: decisions taken on a
+correction that is right on average but wrong in shape cost
+\$`{python} f"{costs['platt'][0] - costs['spline'][0]:,.0f}"` more per 1,000
+episodes than decisions taken on one that follows the curve.
+
+### Why the training team cannot supply them
+
+**Governance does not see calibration.** The training team is validated on ROC
+AUC, which depends only on the order of the scores. Two models with the same
+AUC can differ arbitrarily in what a score of 0.9 means, as the
+[first notebook](02-calibration-why.qmd) showed. A calibration built into the model would be neither measured nor
+protected by the process the training team answers to. A retrained model can
+pass governance with a better AUC and a completely different score scale.
+
+**The quality of a calibration is measured in money.** Whether a calibration
+is good enough depends on what its errors cost, and that depends on the
+amounts at risk and on the costs of friction and abandonment. Only the
+decision engines team has those. The training team could fit a correction, but
+it could not tell an adequate one from an expensive one.
+
+### Calibration must be refitted more often than the model is retrained
+
+The reasons above are about who knows what. There is a further reason that
+would hold even if one team did everything: the two things change at different
+speeds.
+
+**The takeover rate moves faster than the model.** Attack campaigns start and
+stop within weeks. What makes an episode look suspicious changes much more
+slowly, so a model's ranking stays good for a long time while its probabilities
+go stale. A model is retrained perhaps a few times a year, and each release
+passes through governance. A calibration that has to follow the takeover rate
+cannot wait for that cycle.
+
+**A change in the takeover rate is a change in one number.** If attacks become
+$k$ times as frequent, in odds, and nothing else changes, the correct
+probabilities are obtained by adding $\ln k$ to the intercept $b$ of the
+correction. Its shape and the model are untouched, and the channel experiment
+showed that this one number can be fitted from little data. Kept outside the
+model, it is a parameter update that can be made in days. Built into the
+model, it is a model release.
+
+**What happens when calibration is frozen inside the model.** The training
+team has seen this at first hand. A model was calibrated inside the black box
+using data from a period when attacks were temporarily elevated. The
+calibration was correct for that period, and it fixed that period's takeover
+rate into the model's output. When the spike passed, the model went on
+reporting spike-level probabilities, and the decisions built on them were
+distorted until the model itself could be replaced.
+
+The size of such an error is easy to work out. Suppose attacks were three times
+as frequent during the spike. Every probability then carries an extra
+$\ln 3 \approx 1.1$ in log-odds once the spike is over:
+
+| True probability after the spike | Reported by the frozen calibration |
+|---------------------------------:|-----------------------------------:|
+| 0.1%                             | 0.3%                               |
+| 1%                               | 3%                                 |
+| 5%                               | 14%                                |
+| 20%                              | 43%                                |
+| 50%                              | 75%                                |
+
+: The effect of a calibration fitted while attacks were three times as frequent. {#tbl-spike}
+
+An engine that interrupts above a break-even probability would, on these
+numbers, interrupt a large number of genuine customers whose true risk is well
+below it, and pay the cost of friction and abandonment for each. The channel
+experiment above is the same situation in reverse, and there the unadjusted
+correction was the most expensive option. The ranking is unaffected
+throughout, so ROC AUC shows nothing wrong.
+
+An external calibrator fitted during a spike makes the same error. The
+difference is in what happens next: monitoring shows expected takeovers
+running ahead of observed ones, and the level is refitted within days, with no
+change to the model.
+
+**Calibration needs data the model has not seen.** A model is over-confident
+on the episodes it was trained on, so a correction must be fitted on separate
+and more recent episodes. It is a distinct fitting step with its own data
+wherever it is packaged, which removes most of the apparent simplicity of
+doing it inside the model.
+
+**Two kinds of problem stay distinguishable.** With raw scores and
+probabilities logged separately, a fall in ranking quality and a drift in
+calibration are visibly different events. The first is the training team's to
+fix by retraining; the second is the decision engines team's to fix by
+refitting. With calibration inside the model, both appear as "the model is
+wrong" and both lead to a retrain.
+
+### One calibrator per channel
+
+There is enough data to calibrate each channel separately, and that is the
+right choice because the same raw score does not mean the same thing on every
+channel. If episodes scored 0.9 are takeovers 50% of the time on the mobile
+app and 40% of the time on the website, a single correction returns one number
+for both and is wrong for each. No function of the score alone can do better,
+because the two groups have the same score.
+
+So the unit of calibration is the channel. Each channel has its own entry in
+the parameter store, covering the full range of scores. At the least it has
+its own level; where it has enough takeovers across the range, it has its own
+shape as well.
+
+The economics also differ by channel. Friction costs more where the
+alternative is a phone call than where it is a prompt on a device already in
+the customer's hand, and abandonment rates differ accordingly. That changes
+the break-even probabilities, which belong to the decision engine. It does not
+change the calibration.
+
+### What the training team does provide
+
+Keeping calibration outside the model does not leave the training team with
+nothing to do. The arrangement depends on four things from them.
+
+- **A raw score that is never post-processed silently.** Any rescaling changes
+  what every calibrator downstream was fitted on.
+- **A version on every score.** Each calibrator is bound to the model version
+  it was fitted on, and the service refuses to pair it with another.
+- **Scores from a new model before it goes live.** A new model's scores on
+  recent episodes, delivered in advance, let the decision engines team fit and
+  check its calibrators before the switch, not after.
+- **Sound training practice.** Correcting for the downsampling of genuine
+  episodes and training with log loss keep the raw score close to a
+  probability, which keeps the external corrections small and stable. This is
+  welcome, but the decision engines team does not rely on it.
+
+### The calibrators need their own controls
+
+Model governance, working from ranking metrics, cannot validate a calibrator.
+The decision engines team therefore applies its own checks to each entry
+before it is published:
+
+- reliability on held-out episodes of that channel across the whole range,
+  read on a log scale so that errors at low probabilities are visible;
+- expected against observed takeovers, per channel and per band of
+  probability;
+- agreement between the served curve and an isotonic fit;
+- the effect on volumes and on cost, by replaying recent traffic through the
+  new parameters;
+- the interval on the level.
+
+### The resulting arrangement
+
+| Concern | Owner | Where it lives |
+|:--------|:------|:---------------|
+| Ranking quality over the full range | Training team | The model |
+| Evidence for model governance (ROC AUC) | Training team | Model validation |
+| Sampling correction and training loss | Training team | The model |
+| Score version, and advance scores for new models | Training team | Handover to the decision engines team |
+| Probability over the full range, per channel | Decision engines team | Serving-time calibration step |
+| Break-even probabilities and thresholds | Decision engines team | Decision engine |
+| Calibration checks and monitoring | Decision engines team | Offline loop and monitoring |
+
+: Who owns what, and where it lives. {#tbl-division}
+
+The serving-time calibration step is therefore permanent, not a stopgap until
+the model improves. It is the interface between the two teams: the training
+team hands over a ranking that governance has approved, and the decision
+engines team turns it into the probabilities its economics require, for each
+channel, on its own schedule.

@@ -2,7 +2,8 @@
 # from ../notebooks with the embed shortcode.
 format:
   revealjs:
-    theme: simple
+    theme: [simple, theme.scss]   # theme.scss holds the colours and spacing
+    margin: 0.12                   # space around the slide content
     slide-number: true
     echo: false
     html-math-method: katex

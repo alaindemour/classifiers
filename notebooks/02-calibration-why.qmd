@@ -1,0 +1,245 @@
+---
+title: "Calibration 1: why probabilities, not rankings"
+description: "The business case for calibrated ATO scores, and why bank scores have usually been rankings."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+## Ranking versus calibrated probabilities
+
+The running example is an account takeover (ATO) model, that is we look at a model trying to perform a binary classification: is the user genuine or an attacker?
+
+The model watches an episode of activity possibly switching channels and interaction surfaces (logging in, browsing, changing contact details, adding a payee, calling an advisor to send money) and, at a given point in that episode, returns a score between 0 and 1 answering: does what we have seen so far look like a takeover?
+
+There are two quite different things we can ask of that score.
+
+**Ranking.** The score only has to put episodes in the right order: takeovers
+should score higher than episodes driven by the genuine customer. The values
+themselves carry no meaning. A score of 0.8 says "more suspicious than a 0.6",
+and nothing more.
+
+**Calibration.** The score is a probability we can take literally. Among all
+episodes scored 0.02, about 2% turn out to be takeovers; among those scored
+0.3, about 30% do. Formally, a model with score $s(x)$ is calibrated when
+
+$$
+P\bigl(y = 1 \mid s(x) = p\bigr) = p \qquad \text{for every } p \in [0, 1].
+$$
+
+The two properties are independent. Ranking quality is what metrics such as
+ROC AUC measure, and it is unchanged by any transformation of the scores that
+preserves their order. Calibration is exactly the part such a transformation
+can destroy or repair.
+
+### Same ranking, different probabilities
+
+Two models score the same five episodes:
+
+{{< include _tbl-same-ranking.md >}}
+
+Both models order the episodes identically, so they have the same AUC and
+would put the same episodes at the top of any list. Yet they disagree by a
+factor of twenty on how likely E3 is to be a takeover. Nothing in the ranking
+tells us which one to believe. Only comparing scores with observed takeover
+rates does: if about 3% of episodes that look like E3 are takeovers, Model B is
+calibrated and Model A is not, even though A is every bit as good a ranker.
+
+### When ranking is enough
+
+When an episode looks suspicious, the bank interrupts it and asks the customer
+to call, so that an agent can verify who they are. The call centre can absorb
+about 500 of these verification calls a day. The operating rule is therefore
+"interrupt the 500 most suspicious episodes of the day", which in practice
+means setting the cut-off at whatever score is exceeded about 500 times a day.
+
+Only the order matters here. Model A and Model B interrupt the same episodes,
+send the same customers to the phone, and stop the same takeovers. The cut-off
+would be a different number for each model, but it is read off the score
+distribution, not chosen for what the score means.
+
+The same holds whenever the decision is "take the top $k$" or "take the top
+$x$%": the limit is set by capacity.
+
+### When calibration is needed: the product requirements
+
+The purpose of an ATO model is to let the business optimise its profit and
+loss directly, counting both the fraud it prevents and the friction it imposes
+on genuine customers. A model that only ranks cannot do that. It can fill a
+fixed capacity, which manages workload indirectly and is blind to what the
+intervention does to the customer's experience. The five requirements below
+are what the model has to support for the direct approach to be possible, and
+each of them requires a calibrated probability.
+
+**Requirement 1: every decision weighs probability against money.** The model
+must return a takeover probability that can be multiplied by an amount.
+Consider two episodes, each scored at the moment the customer is about to move
+money:
+
+{{< include _tbl-amounts.md >}}
+
+A ranker interrupts E6 first, since it is fifteen times more likely to be a
+takeover. But the expected loss, probability times amount, is almost seven
+times larger for E7. And an interruption is not free: a genuine customer who is
+made to call costs the bank an agent's time and some goodwill. The rule the
+business needs is to interrupt only when the expected loss outweighs that
+cost, and it works only if 0.30 and 0.02 are real probabilities. Fed scores
+that are inflated, the same rule sends far too many genuine customers to the
+phone.
+
+**Requirement 2: the score selects the intervention, not only whether to
+intervene.** Asking for a call is one option among several: let the episode
+continue, send a one-time code, ask the customer to call, or lock the account.
+Each has a different cost to a genuine customer and a different chance of
+stopping an attacker. The model must support choosing the right one for each
+episode. That choice is a comparison of expected costs, which again needs a
+probability.
+
+**Requirement 3: thresholds are business policies with a stated meaning.**
+"Ask the customer to call when the ATO probability exceeds 5%" is a policy the
+business can reason about and sign off: at the limit, it accepts sending
+nineteen genuine customers to the phone to stop one takeover. The model must
+make such policies possible and keep them valid from one model version to the
+next. With an uncalibrated score, a threshold of 0.05 is an arbitrary number
+that has to be re-tuned every time the model is retrained.
+
+**Requirement 4: a score means the same thing at every point of an episode.**
+The model scores the episode as it unfolds: once at login, again when a payee
+is added, again at the transfer. A score of 0.05 must mean the same thing at
+each of these points, so that one policy covers all of them and a jump from
+0.01 to 0.20 after a change of phone number can be read as real evidence.
+Uncalibrated scores from different points are not comparable, even when each
+ranks well on its own.
+
+**Requirement 5: scores add up to forecasts.** Summing the model's
+probabilities over a day's episodes must give the expected number of
+takeovers, and summing probability times amount at risk must give the expected
+loss. Both feed call-centre staffing and loss provisioning. Summing
+uncalibrated scores gives a number with no interpretation.
+
+### Why ATO models are often miscalibrated
+
+Takeovers are rare, often fewer than one episode in ten thousand, so models are
+commonly trained on data where genuine episodes have been downsampled to
+balance the classes. Such a model learns that takeovers are roughly as common
+as genuine activity, and its scores are inflated accordingly: an episode it
+scores 0.5 has a real takeover probability near 0.01%, not 50%. The ranking is
+unaffected, which is why this goes unnoticed as long as the model is only
+evaluated by AUC.
+
+## Historical notes: why bank scores are usually rankings
+
+Delivering a ranking and leaving the probabilities to someone else is a habit
+much older than machine learning in banking. It comes from credit scoring, and
+it was shaped partly by regulation and partly by how scores are built and sold.
+
+### The credit score was designed as a ranking
+
+Fair, Isaac and Company was founded in 1956 and sold its first credit
+scorecards to lenders in the late 1950s; the general-purpose FICO score
+followed in 1989. A scorecard awards points for each attribute of an applicant
+and adds them up. The familiar 300 to 850 range is a convention: the scale is
+set so that a fixed number of points doubles the odds of repayment.
+
+Underneath, then, the score is a rescaled log-odds. But what the score promises
+is only that a higher number is a safer borrower. The default rate behind a
+score of 680 is not fixed. It differs between lenders and products, and it
+moves with the economy: during the 2007 to 2009 crisis, borrowers at a given
+score defaulted far more often than borrowers at the same score a few years
+earlier. Lenders therefore keep their own tables of observed default rate by
+score band, and set their cut-offs from those.
+
+### What regulation asked for
+
+Regulation never forbade probabilities. What it rewarded was scores that are
+explainable, stable and demonstrably able to separate good from bad, and none
+of those requires calibration.
+
+**Explaining decisions.** In the United States, the Equal Credit Opportunity
+Act of 1974 and its Regulation B require a scoring system to be "empirically
+derived, demonstrably and statistically sound", and require lenders to tell a
+declined applicant the principal reasons. This favoured additive scorecards,
+whose points translate directly into reasons, validated by showing that the
+score discriminates (the KS statistic, the Gini coefficient). A score can meet
+all of this without being a probability.
+
+**Capital.** Basel II (2004) did ask for probabilities: a bank using its own
+ratings must estimate a probability of default for each rating grade. But the
+requirement is met in two steps. A scorecard first ranks borrowers into grades;
+each grade is then assigned a long-run average default rate, with a margin of
+conservatism. Ranking and calibration became separate deliverables, often built
+and validated by separate teams.
+
+**Model governance.** Under model risk guidance such as the US supervisors'
+SR 11-7 (2011), changing a model means independent validation and sign-off. A
+cut-off, on the other hand, is a business policy that can be moved the same
+day. Banks learned to freeze the score and steer with cut-offs, which again
+treats the score as an ordering and nothing more.
+
+### Fraud scores inherited the convention
+
+The first widely deployed fraud model, HNC Software's Falcon (1992), was a
+neural network for card fraud that returned a score from 1 to 999. It was
+trained on data pooled from many card issuers. Fraud rates differ from one
+bank to the next and from one month to the next, so the vendor could not
+promise that a 900 meant the same probability everywhere. It promised rank
+ordering, and each bank chose its own cut-off, usually from the volume of
+alerts its operations could handle and the number of false alarms per fraud it
+would tolerate.
+
+The call-centre rule described earlier is exactly this arrangement.
+
+### The operational view: a fixed capacity to fill
+
+Regulation is one half of the explanation. The other is how fraud work is
+organised. What follows is an interpretation drawn from how these processes
+look from the inside, not documented history.
+
+**Fraud detection as an operations problem.** In an established bank with
+branches, most fraud processes end at a person: a call-centre agent, a credit
+specialist, a disputes handler. There is a fixed number of them, and that
+number is the constraint everything else is built around. The question put to
+the model is then "which cases should fill the capacity we have?", and the
+answer needs only an ordering. The threshold is not chosen; it falls out of
+the headcount. Nobody has to ask what a score of 0.8 means, and nobody has to
+put a price on a false positive, because the agent who handles it is already
+paid for.
+
+**Card payments are the exception.** A card authorisation is approved or
+declined automatically, in real time, with no queue behind it. Nothing limits
+how many transactions can be declined, so capacity cannot set the threshold.
+The card business sets it on revenue instead: every genuine purchase declined
+is spending lost, weighed against the fraud prevented. It is the one area of
+a traditional bank where fraud decisions have long been run on economics, and
+the other fraud processes did not follow it.
+
+**Digital actions remove the capacity.** A purely digital platform is in the
+card business's position for every decision. Its usual response to a
+suspicious episode is a step-up such as a push notification to the customer's
+phone, and a push notification has no capacity limit. With nothing to fill,
+the fixed-capacity question has no answer. What limits intervention is what it
+does to genuine customers: the friction it imposes, and the customers who
+abandon what they were doing. Those are costs in money, not in headcount.
+
+{{< include _tbl-views.md >}}
+
+: Two ways of running fraud decisions. {#tbl-views}
+
+A company that started on digital channels has had little reason to adopt the
+fixed-capacity view, and one that measures every step of its customer
+journeys can see abandonment directly and put a price on it. An established
+bank that moves its fraud processes onto digital channels tends to bring the
+fixed-capacity view with it, and to go on asking for a ranking when the
+constraint that made a ranking sufficient is no longer there.
+
+### What this means for an ATO model
+
+An ATO model built inside a bank tends to inherit all of these habits: a score
+validated on ranking metrics, thresholds owned by operations and tuned to
+capacity, and calibration left as a later step, if it happens at all. That is
+adequate as long as the only decision is whom to send to the call centre. Once
+the response to a suspicious episode is a digital step-up, the model is being
+used under the economic view, and the cases in the previous section (weighing
+amounts at risk, choosing between interventions, comparing scores within an
+episode) are where a ranking stops being enough.
+
+The next notebook, [Platt scaling on a black-box model](03-calibration-platt.qmd),
+looks at how to measure calibration and how to restore it.

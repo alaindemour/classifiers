@@ -1,0 +1,96 @@
+---
+title: "Why our ML models need to be calibrated"
+subtitle: "A ranking is not enough. The case, made on the account takeover model."
+description: "Pitch deck drawn from the first calibration notebook."
+---
+
+## The claim
+
+A fraud score can do one of two things.
+
+- **Rank**: a higher score means more suspicious, and nothing more
+- **Give a probability**: of the episodes scored 0.02, about 2% are takeovers
+
+Ranking metrics such as ROC AUC **cannot tell the two apart**.
+
+We validate our models on **ranking**. Our decisions need **probabilities**.
+
+## Same ranking, different probabilities
+
+{{< include ../notebooks/_tbl-same-ranking.md >}}
+
+- **Same order, same AUC**, same episodes at the top of any list
+- A **factor of twenty** apart on how likely E3 is to be a takeover
+- Only observed takeover rates say which model to believe
+
+## When a ranking is enough
+
+The call centre can take about 500 verification calls a day.
+
+- The rule is "interrupt the 500 most suspicious episodes"
+- The cut-off **falls out of the capacity**
+- Nobody has to ask what a score of 0.8 means
+
+This works whenever a **fixed capacity** sets the limit.
+
+## When it is not
+
+{{< include ../notebooks/_tbl-amounts.md >}}
+
+- A ranker interrupts E6 first: it is fifteen times more likely to be a takeover
+- The **expected loss** is almost **seven times larger** for E7
+- Interrupting only when the expected loss outweighs the cost to a genuine
+  customer needs **real probabilities**
+
+## What the model must deliver
+
+To optimise **profit and loss** directly, fraud prevented against friction imposed:
+
+1. Every decision weighs **probability against money**
+2. The score **selects the intervention**, not only whether to intervene
+3. Thresholds are **business policies** with a stated meaning
+4. A score means the **same thing at every point** of an episode
+5. Scores add up to **forecasts**
+
+Each of the five requires a **calibrated probability**.
+
+## Why bank scores are rankings
+
+- **Credit scoring**: the FICO score promises only that a higher number is a
+  safer borrower; lenders keep their own tables of default rate by score
+- **Regulation**: it rewarded scores that are explainable, stable and able to
+  separate good from bad, and none of that requires calibration
+- **Fraud scoring**: Falcon (1992) returned 1 to 999 and promised rank order;
+  each bank set its cut-off from the alerts it could handle
+
+Ranking and calibration became **separate deliverables**.
+
+## Two ways of running fraud decisions {.smaller}
+
+{{< include ../notebooks/_tbl-views.md >}}
+
+## The capacity is going away
+
+- Most of our fraud processes end at a person, and **headcount sets the threshold**
+- **Card payments** are the exception: no queue, so decisions run on revenue
+- A push notification has **no capacity limit** either
+
+With nothing to fill, what limits intervention is **friction and abandonment**.
+Those are costs in **money**, not in headcount.
+
+## Why this goes unnoticed
+
+- Takeovers are rare, so models are trained on downsampled data
+- The scores come out **inflated**: a 0.5 can mean a real probability near 0.01%
+- The ranking is unaffected, so **AUC shows nothing wrong**
+
+## The ask
+
+- Treat a **calibrated probability** as a **requirement** of every model whose score
+  triggers an action on a customer
+- Judge models on the **accuracy of their probabilities** as well as on ranking
+- Set thresholds from **expected loss and the cost of friction**, not from
+  capacity alone
+
+The next notebooks show how: calibration is a small step applied when the
+score is served.
