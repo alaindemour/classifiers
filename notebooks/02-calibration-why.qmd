@@ -70,20 +70,21 @@ are what the model has to support for the direct approach to be possible, and
 each of them requires a calibrated probability.
 
 **Requirement 1: every decision weighs probability against money.** The model
-must return a takeover probability that can be multiplied by an amount.
-Consider two episodes, each scored at the moment the customer is about to move
-money:
+must return a takeover probability that can be multiplied by an amount at risk.
+That amount does not have to be strictly the transfer in front of us: in an
+account takeover, an attacker who succeeds with a small test payment can go on
+to drain the account, so the amount at risk may be the broader account exposure
+rather than a single transaction. Consider two episodes, each scored at the
+moment the customer is about to move money:
 
 {{< include _tbl-amounts.md >}}
 
 A ranker interrupts E6 first, since it is fifteen times more likely to be a
 takeover. But the expected loss, probability times amount, is almost seven
 times larger for E7. And an interruption is not free: a genuine customer who is
-made to call costs the bank an agent's time and some goodwill. The rule the
+made to call costs the bank an agent's time and negative brand perception. The rule the
 business needs is to interrupt only when the expected loss outweighs that
-cost, and it works only if 0.30 and 0.02 are real probabilities. Fed scores
-that are inflated, the same rule sends far too many genuine customers to the
-phone.
+cost, and it works only if 0.30 and 0.02 are real probabilities. If the scores are inflated, the same rule sends far too many genuine customers to a high-friction experience.
 
 **Requirement 2: the score selects the intervention, not only whether to
 intervene.** Asking for a call is one option among several: let the episode
