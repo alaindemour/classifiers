@@ -227,3 +227,6 @@ __marimo__/
 /.quarto/
 **/*.quarto_ipynb
 /_freeze/
+
+# macOS
+.DS_Store
