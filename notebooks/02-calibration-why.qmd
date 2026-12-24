@@ -65,7 +65,7 @@ The purpose of an ATO model is to let the business optimise its profit and
 loss directly, counting both the fraud it prevents and the friction it imposes
 on genuine customers. A model that only ranks cannot do that. It can fill a
 fixed capacity, which manages workload indirectly and is blind to what the
-intervention does to the customer's experience. The five requirements below
+intervention does to the customer's experience. The four requirements below
 are what the model has to support for the direct approach to be possible, and
 each of them requires a calibrated probability.
 
@@ -81,20 +81,11 @@ moment the customer is about to move money:
 
 A ranker interrupts E6 first, since it is fifteen times more likely to be a
 takeover. But the expected loss, probability times amount, is almost seven
-times larger for E7. And an interruption is not free: a genuine customer who is
-made to call costs the bank an agent's time and negative brand perception. The rule the
-business needs is to interrupt only when the expected loss outweighs that
-cost, and it works only if 0.30 and 0.02 are real probabilities. If the scores are inflated, the same rule sends far too many genuine customers to a high-friction experience.
+times larger for E7. And an interruption is not free: a legit customer who is
+presented with a step up can clog the call center or abandon the journey creating negative brand perception.
+We should send customers to step up only when the expected loss outweighs overall friction costs, and it works only if 0.30 and 0.02 are real probabilities which can be multiplied by the amount at risk to give meaningful expected loss.
 
-**Requirement 2: the score selects the intervention, not only whether to
-intervene.** Asking for a call is one option among several: let the episode
-continue, send a one-time code, ask the customer to call, or lock the account.
-Each has a different cost to a genuine customer and a different chance of
-stopping an attacker. The model must support choosing the right one for each
-episode. That choice is a comparison of expected costs, which again needs a
-probability.
-
-**Requirement 3: thresholds are business policies with a stated meaning.**
+**Requirement 2: thresholds are business policies with a stated meaning.**
 "Ask the customer to call when the ATO probability exceeds 5%" is a policy the
 business can reason about and sign off: at the limit, it accepts sending
 nineteen genuine customers to the phone to stop one takeover. The model must
@@ -102,7 +93,7 @@ make such policies possible and keep them valid from one model version to the
 next. With an uncalibrated score, a threshold of 0.05 is an arbitrary number
 that has to be re-tuned every time the model is retrained.
 
-**Requirement 4: a score means the same thing at every point of an episode.**
+**Requirement 3: a score means the same thing at every point of an episode.**
 The model scores the episode as it unfolds: once at login, again when a payee
 is added, again at the transfer. A score of 0.05 must mean the same thing at
 each of these points, so that one policy covers all of them and a jump from
@@ -110,7 +101,7 @@ each of these points, so that one policy covers all of them and a jump from
 Uncalibrated scores from different points are not comparable, even when each
 ranks well on its own.
 
-**Requirement 5: scores add up to forecasts.** Summing the model's
+**Requirement 4: scores add up to forecasts.** Summing the model's
 probabilities over a day's episodes must give the expected number of
 takeovers, and summing probability times amount at risk must give the expected
 loss. Both feed call-centre staffing and loss provisioning. Summing
