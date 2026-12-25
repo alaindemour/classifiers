@@ -37,31 +37,26 @@ This works whenever a **fixed capacity** sets the limit.
 
 {{< include ../notebooks/_tbl-amounts.md >}}
 
-- A ranker interrupts E6 first: it is fifteen times more likely to be a takeover
-- The **expected loss** is almost **seven times larger** for E7
-- Interrupting only when the expected loss outweighs the cost to a genuine
-  customer needs **real probabilities**
+- A ranker interrupts E6 first: fifteen times higher takeover probability
+- **Expected loss** ($\mathbb{E}[\text{loss}]$) is almost **seven times larger** for E7
+- Earlier in an episode (login, phone change, payee add), amount at risk is **account exposure**
+- Stepping up only when expected loss outweighs friction and abandonment needs **real probabilities**
 
-## What the model must deliver
+## What calibrated probabilities unlock
 
-To optimise **profit and loss** directly, fraud prevented against friction imposed:
+Optimise **P&L directly**—making capacity a consequence, not the driver:
 
-1. Every decision weighs **probability against money**
-2. The score **selects the intervention**, not only whether to intervene
-3. Thresholds are **business policies** with a stated meaning
-4. A score means the **same thing at every point** of an episode
-5. Scores add up to **forecasts**
+1. **Expected-value decisions ($\mathbb{E}[\text{loss}]$)**: weigh takeover risk against dollars at stake
+2. **Readable, stable thresholds**: policies (*over \$50 expected loss, or over 80% probability guardrail*) survive model retrains
+3. **Journey-wide consistency**: a score means the same thing at login, payee add, and transfer
+4. **Falsifiable forecasts**: sum scores into testable loss, staffing, and tech-ROI projections
 
-Each of the five requires a **calibrated probability**.
+## Why bank scores are rankings {.smaller}
 
-## Why bank scores are rankings
-
-- **Credit scoring**: the FICO score promises only that a higher number is a
-  safer borrower; lenders keep their own tables of default rate by score
-- **Regulation**: it rewarded scores that are explainable, stable and able to
-  separate good from bad, and none of that requires calibration
-- **Fraud scoring**: Falcon (1992) returned 1 to 999 and promised rank order;
-  each bank set its cut-off from the alerts it could handle
+- **Credit scoring**: FICO scorecards (1958; bureau score 1989) promise rank order, not a fixed default rate; lenders map score bands to their own bad rates
+- **Regulation**: Reg B rewarded explainable discrimination (KS, Gini); Basel II separated ranking from conservative long-run capital PDs
+- **Model governance**: MRM (SR 11-7, now SR 26-2) made model changes slow, so banks froze the score and steered with cut-offs in the fraud rules layer
+- **Consortium fraud models**: Falcon (1992, 1–999) pooled data across issuers with different fraud rates and promised only rank order
 
 Ranking and calibration became **separate deliverables**.
 
@@ -69,35 +64,25 @@ Ranking and calibration became **separate deliverables**.
 
 {{< include ../notebooks/_tbl-views.md >}}
 
-## Manual labour is no longer the limit
+## Manual labour is no longer the limit {.smaller}
 
-- Today most suspicious cases go to **a person**: an agent, a credit
-  specialist, a disputes handler
-- We can act on only **as many cases as those people can handle**
-- Digital step-ups remove that limit: a push notification can be sent **any
-  number of times**
-- **Card payments** already work this way, and run on revenue
+- In a traditional bank, most fraud processes end at **a person**—so headcount sets the threshold
+- **Card POS authorisation** was the exception: millisecond decisions where false declines immediately cost interchange revenue and top-of-wallet habit
+- Retail bank transfers carry **no per-transaction fee**, hiding friction costs off the immediate P&L
+- Digital step-ups (like push notifications) have **no capacity limit**
 
-Once labour is not scarce, what limits intervention is **friction and
-abandonment**: costs in **money**, not in headcount.
+Once labour is not the bottleneck, what limits intervention is **customer friction and abandonment**: costs in **money**, not headcount.
 
 ## Why this goes unnoticed
 
-- **We only measure ranking.** ROC AUC looks at the order of the scores, so
-  inflated scores get exactly the same AUC
-- **Training inflates scores without changing their order.** Takeovers are
-  rare, so genuine episodes are downsampled; a 0.5 can then mean a real
-  probability near 0.01%
-- **Nobody reads the score as a probability.** Thresholds come from capacity,
-  so a wrong scale never shows up as a wrong decision
+- **We only measure ranking.** ROC AUC looks only at score order, so inflated scores get the exact same AUC
+- **Downsampling inflates scores silently.** Training on balanced classes when takeovers are fewer than 1 in 10,000 turns a 0.01% risk into a 0.50 score
+- **Capacity thresholds hide the wrong scale.** Until scores are multiplied by dollars or compared across checkpoints, miscalibration never surfaces
 
 ## The ask
 
-- Treat a **calibrated probability** as a **requirement** of every model whose score
-  triggers an action on a customer
-- Judge models on the **accuracy of their probabilities** as well as on ranking
-- Set thresholds from **expected loss and the cost of friction**, not from
-  capacity alone
+- Require **calibrated probabilities at every episode checkpoint** for any model that triggers customer friction
+- Evaluate models on **calibration accuracy**, not ranking metrics alone
+- Express fraud policies in **expected loss** (paired with high-probability account-integrity guardrails) so rules stay stable across retrains
 
-The next notebooks show how: calibration is a small step applied when the
-score is served.
+The next notebooks show how to measure calibration and how to restore it.
