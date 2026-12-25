@@ -59,57 +59,79 @@ distribution, not chosen for what the score means.
 The same holds whenever the decision is "take the top $k$" or "take the top
 $x$%": the limit is set by capacity.
 
-### When calibration is needed: the product requirements
+### When calibration is needed: what probabilities unlock
 
-The purpose of an ATO model is to let the business optimise its profit and
-loss directly, counting both the fraud it prevents and the friction it imposes
-on genuine customers. A model that only ranks cannot do that. It can fill a
-fixed capacity, which manages workload indirectly and is blind to what the
-intervention does to the customer's experience. The four requirements below
-are what the model has to support for the direct approach to be possible, and
-each of them requires a calibrated probability.
+The purpose of an ATO model should be primarily to let the business optimise its profit and
+loss (P&L) directly, operational capacity management should be a consequence, not a driver.
+Requiring the model to return calibrated probabilities unlocks four capabilities that a ranker cannot
+deliver.
 
-**Requirement 1: every decision weighs probability against money.** The model
-must return a takeover probability that can be multiplied by an amount at risk.
-At a transfer, that amount is the payment itself; earlier in the episode—at
-login, a phone-number change, or adding a payee, when no money is moving
-yet—it is the account exposure at stake (such as the available balance or daily
-transfer limit). Consider two episodes, each scored at the moment the customer
-is about to move money:
+::: {.callout-note appearance="simple" icon=false}
+## 1. Every decision weighs probability against money
+
+A calibrated takeover probability can be multiplied by an amount at risk. At a
+transfer, that amount is the payment itself; earlier in the episode—at login, a
+phone-number change, or adding a payee, when no money is moving yet—it is the
+account exposure at stake (such as the available balance or daily transfer
+limit). Consider two episodes, each scored at the moment the customer is about
+to move money:
 
 {{< include _tbl-amounts.md >}}
 
 A ranker interrupts E6 first, since it is fifteen times more likely to be a
 takeover. But the expected loss, probability times amount, is almost seven
 times larger for E7. And an interruption is not free: a legit customer who is
-presented with a step up can clog the call center or abandon the journey creating negative brand perception.
-We should send customers to step up only when the expected loss outweighs overall friction costs, and it works only if 0.30 and 0.02 are real probabilities which can be multiplied by the amount at risk to give meaningful expected loss.
+presented with a step up can clog the call center or abandon the journey,
+creating negative brand perception. We should send customers to step up only
+when the expected loss outweighs overall friction costs, and that works only if
+0.30 and 0.02 are real probabilities that can be multiplied by the amount at
+risk to give a meaningful expected loss. This is not a passing ML fashion:
+mathematically, it is simply driving decisions by expected value
+($\mathbb{E}[\text{loss}]$)—the foundational principle of quantitative finance,
+insurance pricing, and risk management.
+:::
 
-**Requirement 2: thresholds stay readable and stable when the model changes.**
-"Require a high-friction step-up, like 'call us', whenever expected loss
-exceeds \$50—or whenever the ATO probability exceeds 80%, regardless of the
-balance, to keep near-certain attackers out of the account" is a policy the
-business can reason about and sign off. The dollar rule ties friction directly
-to expected loss, and the 80% guardrail sets a clear boundary on account
-integrity (at the cut-off itself, accepting one genuine customer sent to the
-phone for every four takeovers stopped, and fewer on average above it). Both
-policies stay valid from one model version to the next only because the score
-is a real probability. With an uncalibrated score, both cut-offs are arbitrary
-numbers that have to be re-tuned every time the model is retrained.
+::: {.callout-note appearance="simple" icon=false}
+## 2. Thresholds stay readable and stable when the model changes
 
-**Requirement 3: a score means the same thing at every point of an episode.**
+Once decisions rest on real probabilities, business policies become portable
+across model releases. "Require a high-friction step-up, like 'call us',
+whenever expected loss exceeds \$50—or whenever the ATO probability exceeds
+80%, regardless of the balance, to keep near-certain attackers out of the
+account" is a policy Product and Risk can reason about and sign off. The dollar
+rule ties friction directly to expected loss, and the 80% guardrail sets a
+clear boundary on account integrity (at the cut-off itself, accepting one
+genuine customer sent to the phone for every four takeovers stopped, and fewer
+on average above it). When Data Science retrains or replaces the model, those
+policies stay valid without re-tuning. With an uncalibrated score, both
+cut-offs are arbitrary numbers that shift every time the model changes.
+:::
+
+::: {.callout-note appearance="simple" icon=false}
+## 3. A score means the same thing at every point of an episode
+
 The model scores the episode as it unfolds: once at login, again when a payee
-is added, again at the transfer. A score of 0.05 must mean the same thing at
-each of these points, so that one policy covers all of them and a jump from
-0.01 to 0.20 after a change of phone number can be read as real evidence.
-Uncalibrated scores from different points are not comparable, even when each
-ranks well on its own.
+is added, again at the transfer. When calibration holds at each decision
+point—not just on average across the day—a score of 0.05 means the same thing
+everywhere, so one policy covers the whole journey and a jump from 0.01 to 0.20
+after a change of phone number can be read as real evidence. Uncalibrated
+scores from different points are not comparable, even when each ranks well on
+its own.
+:::
 
-**Requirement 4: scores add up to forecasts.** Summing the model's
-probabilities over a day's episodes must give the expected number of
-takeovers, and summing probability times amount at risk must give the expected
-loss. Both feed call-centre staffing and loss provisioning. Summing
-uncalibrated scores gives a number with no interpretation.
+::: {.callout-note appearance="simple" icon=false}
+## 4. Scores turn into falsifiable financial and capacity forecasts
+
+Because calibrated probabilities represent real frequencies, summing them over
+a day's or quarter's episodes gives the expected number of attempted takeovers,
+and summing probability times amount at risk gives the expected gross loss
+before controls. That lets Product, Finance, and Operations run concrete
+projections—from call-centre staffing and loss provisioning to sizing the ROI
+of new fraud-tech investments. Better still, those projections are falsifiable:
+you can compare predicted counts and dollars against realised outcomes and
+catch model drift or emerging attack waves early. Summing uncalibrated scores
+produces a number with no real-world unit to test against.
+:::
 
 ### Why ATO models are often miscalibrated
 
@@ -130,18 +152,19 @@ it was shaped partly by regulation and partly by how scores are built and sold.
 ### The credit score was designed as a ranking
 
 Fair, Isaac and Company was founded in 1956 and sold its first credit
-scorecards to lenders in the late 1950s; the general-purpose FICO score
-followed in 1989. A scorecard awards points for each attribute of an applicant
-and adds them up. The familiar 300 to 850 range is a convention: the scale is
-set so that a fixed number of points doubles the odds of repayment.
+scorecards to lenders in 1958; the general-purpose bureau FICO score followed
+in 1989. In a standard scorecard, points are awarded for each attribute of an
+applicant and added up. The familiar 300 to 850 range is a convention: the
+scale is set so that a fixed number of points doubles the odds of repayment.
 
-Underneath, then, the score is a rescaled log-odds. But what the score promises
-is only that a higher number is a safer borrower. The default rate behind a
-score of 680 is not fixed. It differs between lenders and products, and it
-moves with the economy: during the 2007 to 2009 crisis, borrowers at a given
-score defaulted far more often than borrowers at the same score a few years
-earlier. Lenders therefore keep their own tables of observed default rate by
-score band, and set their cut-offs from those.
+Underneath, then, a single scorecard is a rescaled log-odds (and the bureau
+FICO score aligns an ensemble of segmented scorecards onto that common scale).
+What the score promises is only that a higher number is a safer borrower. The
+default rate behind a score of 680 is not fixed. It differs between lenders and
+products, and it moves with the economy: during the 2007 to 2009 crisis,
+borrowers at a given score defaulted far more often than borrowers at the same
+score a few years earlier. Lenders therefore keep their own tables of observed
+default rate by score band, and set their cut-offs from those.
 
 ### What regulation asked for
 
@@ -150,36 +173,45 @@ explainable, stable and demonstrably able to separate good from bad, and none
 of those requires calibration.
 
 **Explaining decisions.** In the United States, the Equal Credit Opportunity
-Act of 1974 and its Regulation B require a scoring system to be "empirically
-derived, demonstrably and statistically sound", and require lenders to tell a
-declined applicant the principal reasons. This favoured additive scorecards,
-whose points translate directly into reasons, validated by showing that the
-score discriminates (the KS statistic, the Gini coefficient). A score can meet
-all of this without being a probability.
+Act (1974, amended in 1976) and its Regulation B require lenders to give a
+declined applicant the specific principal reasons for adverse action, and
+Regulation B's definition of an "empirically derived, demonstrably and
+statistically sound" scoring system (originally set as the legal test for
+models using age) became the de facto industry benchmark for scorecard design.
+This favoured additive scorecards, whose points translate directly into
+reasons, validated by showing that the score discriminates (the KS statistic,
+the Gini coefficient). A score can meet all of this without being a
+probability.
 
-**Capital.** Basel II (2004) did ask for probabilities: a bank using its own
-ratings must estimate a probability of default for each rating grade. But the
-requirement is met in two steps. A scorecard first ranks borrowers into grades;
-each grade is then assigned a long-run average default rate, with a margin of
-conservatism. Ranking and calibration became separate deliverables, often built
+**Capital.** Basel II (2004) did ask the largest banks using internal models
+for probabilities: a bank under the Internal Ratings-Based approach must
+estimate a probability of default for each wholesale rating grade or retail
+pool. But the requirement is met in two steps—a scorecard first ranks borrowers
+into grades or pools, and each bucket is then assigned a long-run average
+default rate padded with a margin of conservatism and regulatory floors. Even
+where regulation asked for probabilities, it asked for conservative capital
+estimates rather than sharp point-in-time probabilities for marginal P&L
+decisions, and ranking and calibration became separate deliverables often built
 and validated by separate teams.
 
-**Model governance.** Under model risk guidance such as the US supervisors'
-SR 11-7 (2011), changing a model means independent validation and sign-off. A
-cut-off, on the other hand, is a business policy that can be moved the same
-day. Banks learned to freeze the score and steer with cut-offs, which again
-treats the score as an ordering and nothing more.
+**Model governance.** Under US supervisory guidance on model risk management—SR
+11-7 from 2011 until its replacement by SR 26-2 in 2026—changing a statistical
+model requires formal validation and sign-off. In fraud operations, banks
+therefore separated the governed scoring model from the operational strategy or
+rules layer, where fraud strategy teams could adjust score cut-offs rapidly
+during an active attack. Banks learned to freeze the score and steer with
+cut-offs, which again treats the score as an ordering and nothing more.
 
 ### Fraud scores inherited the convention
 
-The first widely deployed fraud model, HNC Software's Falcon (1992), was a
-neural network for card fraud that returned a score from 1 to 999. It was
-trained on data pooled from many card issuers. Fraud rates differ from one
-bank to the next and from one month to the next, so the vendor could not
-promise that a 900 meant the same probability everywhere. It promised rank
-ordering, and each bank chose its own cut-off, usually from the volume of
-alerts its operations could handle and the number of false alarms per fraud it
-would tolerate.
+The first widely deployed fraud model, HNC Software's Falcon (1992, later
+acquired by FICO), was a neural network for card fraud that returned a score
+from 1 to 999. It was trained on consortium data pooled from many card issuers.
+Fraud rates differ from one bank to the next and from one month to the next, so
+the vendor could not promise that a 900 meant the same probability everywhere.
+It promised rank ordering, and each bank chose its own cut-off, usually from
+the volume of alerts its operations could handle and the number of false alarms
+per fraud it would tolerate.
 
 The call-centre rule described earlier is exactly this arrangement.
 
@@ -199,13 +231,18 @@ the headcount. Nobody has to ask what a score of 0.8 means, and nobody has to
 put a price on a false positive, because the agent who handles it is already
 paid for.
 
-**Card payments are the exception.** A card authorisation is approved or
-declined automatically, in real time, with no queue behind it. Nothing limits
-how many transactions can be declined, so capacity cannot set the threshold.
-The card business sets it on revenue instead: every genuine purchase declined
-is spending lost, weighed against the fraud prevented. It is the one area of
-a traditional bank where fraud decisions have long been run on economics, and
-the other fraud processes did not follow it.
+**Card payments are the exception.** While card fraud teams still ran analyst
+queues for post-authorisation alerts, the point-of-sale authorisation decision
+itself had to approve or decline in milliseconds, with no agent queue gating
+the swipe. Nothing limited how many transactions could be declined, so capacity
+could not set the decline threshold. The card business set it on revenue
+instead: every genuine purchase declined immediately cost interchange or
+merchant-discount revenue and risked losing top-of-wallet habit, weighed
+against the fraud prevented. By contrast, a retail bank transfer carries no
+per-transaction fee revenue, hiding the cost of friction off the immediate P&L.
+Card authorisation became the one area of a traditional bank where fraud
+decisions have long been run on economics, and the other fraud processes did
+not follow it.
 
 **Digital actions remove the capacity.** A purely digital platform is in the
 card business's position for every decision. Its usual response to a
@@ -233,9 +270,9 @@ validated on ranking metrics, thresholds owned by operations and tuned to
 capacity, and calibration left as a later step, if it happens at all. That is
 adequate as long as the only decision is whom to send to the call centre. Once
 the response to a suspicious episode is a digital step-up, the model is being
-used under the economic view, and the cases in the previous section (weighing
-amounts at risk, choosing between interventions, comparing scores within an
-episode) are where a ranking stops being enough.
+used under the economic view, and the capabilities in the previous section
+(weighing amounts at risk, keeping policies stable across retrains, comparing
+scores across an episode, and running falsifiable forecasts) are where a
+ranking stops being enough.
 
-The next notebook, [Platt scaling on a black-box model](03-calibration-platt.qmd),
-looks at how to measure calibration and how to restore it.
+
