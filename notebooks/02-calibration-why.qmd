@@ -85,13 +85,16 @@ times larger for E7. And an interruption is not free: a legit customer who is
 presented with a step up can clog the call center or abandon the journey creating negative brand perception.
 We should send customers to step up only when the expected loss outweighs overall friction costs, and it works only if 0.30 and 0.02 are real probabilities which can be multiplied by the amount at risk to give meaningful expected loss.
 
-**Requirement 2: thresholds are business policies with a stated meaning.**
-"Ask the customer to call when the ATO probability exceeds 5%" is a policy the
-business can reason about and sign off: at the limit, it accepts sending
-nineteen genuine customers to the phone to stop one takeover. The model must
-make such policies possible and keep them valid from one model version to the
-next. With an uncalibrated score, a threshold of 0.05 is an arbitrary number
-that has to be re-tuned every time the model is retrained.
+**Requirement 2: thresholds stay readable and stable when the model changes.**
+"Ask the customer to step up with something very high friction, like 'call us',
+when the ATO probability exceeds 80%" is a policy the business can reason about
+and sign off: for the borderline cases right at the cut-off, it accepts sending
+one genuine customer to the phone to stop four takeovers (the average ratio
+across all challenged customers will be even lower, because higher-risk episodes
+sit well above 80%). The model must make such policies possible and keep them
+valid from one model version to the next. With an uncalibrated score, a
+threshold of 0.80 is an arbitrary number that has to be re-tuned every time the
+model is retrained.
 
 **Requirement 3: a score means the same thing at every point of an episode.**
 The model scores the episode as it unfolds: once at login, again when a payee
