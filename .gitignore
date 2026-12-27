@@ -226,7 +226,9 @@ __marimo__/
 /_site/
 /.quarto/
 **/*.quarto_ipynb
+**/*_files/
 /_freeze/
+.Rhistory
 
 # macOS
 .DS_Store
