@@ -1,7 +1,6 @@
 ---
 title: "Calibration 1: why probabilities, not rankings"
 description: "The business case for calibrated ATO scores, and why bank scores have usually been rankings."
-jupyter: python3   # the project venv; must be set per notebook
 ---
 
 ## Ranking versus calibrated probabilities

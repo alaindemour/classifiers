@@ -1,6 +1,6 @@
 ---
-title: "Logistic regression"
-description: "The sigmoid, the log-odds and a linear decision boundary."
+title: "Logistic regression, step by step"
+description: "From linear regression and basic probability to log-odds, the sigmoid curve, log loss, and linear decision boundaries."
 jupyter: python3   # the project venv; must be set per notebook
 ---
 
@@ -8,57 +8,685 @@ jupyter: python3   # the project venv; must be set per notebook
 #| label: setup
 #| include: false
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
-from sklearn.linear_model import LogisticRegression
+from plotly.subplots import make_subplots
+from scipy.special import expit
+from sklearn.linear_model import LinearRegression, LogisticRegression
 
-from classifiers import show, two_gaussians
+from classifiers import COLORS, logit, show, two_gaussians
+from classifiers.plotting import NEUTRAL
 ```
 
-## The model
-
-Logistic regression models the probability of the positive class as a sigmoid
-of a linear score:
+In standard linear regression, we predict a continuous number—a house price, a
+temperature, a balance—by combining inputs with weights and an intercept:
 
 $$
-P(y = 1 \mid x) = \sigma(w^\top x + b), \qquad \sigma(z) = \frac{1}{1 + e^{-z}}
+\hat{y} = w x + b.
 $$
 
-The score $w^\top x + b$ is the log-odds, so the decision boundary
-$P(y = 1 \mid x) = \tfrac12$ is the hyperplane $w^\top x + b = 0$.
+In classification, the outcome we want to predict is not a continuous number.
+It is a **yes/no event**, written $y \in \{0, 1\}$: is this login an account
+takeover ($y = 1$) or the genuine customer ($y = 0$)? And instead of a bare yes
+or no, we want the model to output a **probability** $p = P(y = 1 \mid x)$
+between $0$ and $1$.
+
+This notebook builds logistic regression from scratch, assuming only basic
+probability and standard linear regression.
+
+## 1. Why a straight line fails on 0/1 outcomes
+
+Suppose we observe a single risk signal $x$ on each login attempt—say, an
+anomaly score summarizing how unusual the device and network look—along with
+whether the session turned out to be genuine ($y = 0$) or a takeover ($y = 1$).
 
 ```{python}
-#| label: fig-sigmoid
-#| fig-cap: "The sigmoid maps a real-valued score to a probability."
-z = np.linspace(-8, 8, 200)
-fig = go.Figure(go.Scatter(x=z, y=1 / (1 + np.exp(-z)), mode="lines"))
-fig.update_layout(xaxis_title="score z", yaxis_title="σ(z)")
+#| label: sim-1d
+rng = np.random.default_rng(7)
+n_1d = 240
+x_1d = rng.uniform(-3.0, 4.5, n_1d)
+p_1d_true = expit(1.4 * x_1d - 0.7)
+y_1d = rng.binomial(1, p_1d_true)
+
+lin = LinearRegression().fit(x_1d.reshape(-1, 1), y_1d)
+grid_x = np.linspace(-3.2, 4.7, 300)
+```
+
+What happens if we treat $y \in \{0, 1\}$ as an ordinary number and fit a
+straight line $\hat{y} = w x + b$ by least squares?
+
+```{python}
+#| label: fig-linear-fail
+#| fig-cap: "A least-squares line fitted directly to 0/1 outcomes spills below 0 and above 1."
+jitter = rng.uniform(-0.03, 0.03, n_1d)
+
+fig = go.Figure()
+fig.add_hrect(y0=-0.35, y1=0.0, fillcolor="#fdecea", opacity=0.45, line_width=0)
+fig.add_hrect(y0=1.0, y1=1.35, fillcolor="#fdecea", opacity=0.45, line_width=0)
+fig.add_hline(y=0, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+fig.add_hline(y=1, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+
+for label, name, colour in [(0, "genuine (y = 0)", COLORS[0]), (1, "takeover (y = 1)", COLORS[1])]:
+    mask = y_1d == label
+    fig.add_scatter(x=x_1d[mask], y=y_1d[mask] + jitter[mask], mode="markers",
+                    name=name, marker={"color": colour, "size": 6, "opacity": 0.65})
+
+fig.add_scatter(x=grid_x, y=lin.predict(grid_x.reshape(-1, 1)), mode="lines",
+                name="linear regression", line={"color": "#222222", "width": 2.5})
+fig.update_layout(xaxis_title="risk signal x", yaxis_title="predicted value",
+                  yaxis_range=[-0.35, 1.35])
 show(fig)
 ```
 
-## Fitting two Gaussian blobs
+@fig-linear-fail shows two immediate problems:
+
+1. **Impossible probabilities.** In the shaded bands, the line predicts
+   negative probabilities on the left and probabilities greater than $1$ on the
+   right.
+2. **Extreme points tilt the whole line.** If a batch of obvious takeovers
+   arrives at $x = 10$ with $y = 1$, a straight line has to flatten its slope
+   to avoid shooting up to $\hat{y} = 3$—which shifts where the line crosses
+   $0.5$ in the middle, even though nothing changed there.
+
+The mismatch is structural: a linear formula $w x + b$ ranges over the entire
+real line $(-\infty, +\infty)$, while a probability $p$ must stay inside
+$[0, 1]$. To connect them cleanly, we need a two-way bridge between $(0, 1)$
+and $(-\infty, +\infty)$.
+
+## 2. Building the bridge: probability, odds, and log-odds
+
+We can stretch $(0, 1)$ onto $(-\infty, +\infty)$ in two intuitive steps.
+
+### Step 1: from probability to odds
+
+If an event happens with probability $p$, it fails to happen with probability
+$1 - p$. The **odds** of the event are the ratio of the two:
+
+$$
+\text{odds} = \frac{p}{1 - p}.
+$$
+
+Odds express how many times more likely the event is to happen than not happen:
+
+- If $p = 0.50$, $\text{odds} = \frac{0.50}{0.50} = 1$ ("$1$ to $1$", or even odds).
+- If $p = 0.80$, $\text{odds} = \frac{0.80}{0.20} = 4$ ("$4$ to $1$ in favour").
+- If $p = 0.20$, $\text{odds} = \frac{0.20}{0.80} = 0.25$ ("$1$ to $4$ against").
+
+Moving from probability to odds removes the upper ceiling: as $p$ approaches
+$1$, the odds grow without bound towards $+\infty$.
+
+However, odds are **lopsided**. Every probability below $0.50$ is squashed
+between $0$ and $1$, while probabilities above $0.50$ stretch from $1$ to
+$+\infty$. A $4$-to-$1$ chance in favour ($\text{odds} = 4$) and a $4$-to-$1$
+chance against ($\text{odds} = 0.25$) are symmetric situations, yet $4$ and
+$0.25$ sit at very different distances from $1$.
+
+### Step 2: from odds to log-odds
+
+Taking the natural logarithm of the odds removes the lower floor and makes the
+scale completely symmetric around zero. This quantity is called the
+**log-odds** (or **logit**):
+
+$$
+\ell = \ln\!\left(\frac{p}{1 - p}\right).
+$$
+
+Because $\ln(1/k) = -\ln(k)$, flipping $p$ to $1 - p$ simply flips the sign of
+the log-odds:
+
+| Probability $p$ | Odds $\dfrac{p}{1 - p}$ | Spoken odds | Log-odds $\ln\dfrac{p}{1 - p}$ |
+|----------------:|------------------------:|:-----------:|-------------------------------:|
+| 0.01 (1%)       | 0.0101                  | 1 to 99     | $-4.60$                        |
+| 0.10 (10%)      | 0.1111                  | 1 to 9      | $-2.20$                        |
+| 0.20 (20%)      | 0.2500                  | 1 to 4      | $-1.39$                        |
+| **0.50 (50%)**  | **1.0000**              | **1 to 1**  | **$0.00$**                     |
+| 0.80 (80%)      | 4.0000                  | 4 to 1      | $+1.39$                        |
+| 0.90 (90%)      | 9.0000                  | 9 to 1      | $+2.20$                        |
+| 0.99 (99%)      | 99.0000                 | 99 to 1     | $+4.60$                        |
+
+: Corresponding values of probability, odds, and log-odds. Notice the exact mirror symmetry around $p = 0.50$. {#tbl-odds}
+
+```{python}
+#| label: fig-log-odds
+#| fig-cap: "The log-odds transformation stretches probabilities in (0, 1) symmetrically across (-∞, +∞)."
+p_grid = np.linspace(0.002, 0.998, 400)
+landmarks_p = np.array([0.01, 0.10, 0.20, 0.50, 0.80, 0.90, 0.99])
+
+fig = go.Figure()
+fig.add_hline(y=0, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+fig.add_vline(x=0.5, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+fig.add_scatter(x=p_grid, y=logit(p_grid), mode="lines", name="log-odds",
+                line={"color": COLORS[0], "width": 2.5})
+fig.add_scatter(x=landmarks_p, y=logit(landmarks_p), mode="markers",
+                name="table landmarks", marker={"color": COLORS[1], "size": 8})
+fig.update_layout(xaxis_title="probability p", yaxis_title="log-odds ln(p / (1 − p))",
+                  xaxis_range=[0, 1], yaxis_range=[-6.5, 6.5])
+show(fig)
+```
+
+Log-odds range freely from $-\infty$ to $+\infty$, with $0$ sitting right at
+50/50—making log-odds a natural target for a linear equation $z = w x + b$.
+
+## 3. Crossing back: the logistic (sigmoid) function
+
+Logistic regression makes one simple modelling assumption: **the log-odds of
+the event are a linear function of the inputs**:
+
+$$
+\ln\!\left(\frac{p}{1 - p}\right) = w x + b.
+$$
+
+Let $z = w x + b$ denote that linear score. How do we recover the probability
+$p$ from $z$? We invert the log-odds equation in three short algebra steps:
+
+$$
+\frac{p}{1 - p} = e^{z}
+\quad\Longrightarrow\quad
+p = (1 - p)\,e^{z}
+\quad\Longrightarrow\quad
+p\,(1 + e^{z}) = e^{z}.
+$$
+
+Dividing through by $1 + e^{z}$—and then dividing numerator and denominator by
+$e^{z}$—gives the **logistic function**, usually written $\sigma(z)$ and often
+called the **sigmoid** because of its S-shape:
+
+$$
+p = \sigma(z) = \frac{1}{1 + e^{-z}}.
+$$
+
+```{dot}
+//| label: fig-pipeline
+//| fig-cap: "Logistic regression in two stages: a standard linear model produces a log-odds score z, and the sigmoid turns z into a probability."
+//| fig-width: 5.5
+//| fig-height: 1.3
+digraph pipeline {
+    rankdir=LR;
+    size="5.3,1.3";
+    nodesep=0.35; ranksep=0.55;
+    fontname="Helvetica"; fontsize=11; fontcolor="#666666";
+    node [shape=box, style="rounded,filled", fillcolor="#eef4fc", color="#257de0",
+          fontname="Helvetica", fontsize=11, margin="0.16,0.10"];
+    edge [fontname="Helvetica", fontsize=10, color="#666666", fontcolor="#444444", arrowsize=0.7];
+
+    X [label="Inputs\nx"];
+    Z [label="Linear score (log-odds)\nz = w x + b"];
+    P [label="Probability\np = 1 / (1 + e⁻ᶻ)", fillcolor="#fdf1ea", color="#f47230"];
+
+    X -> Z [label="weights w, b"];
+    Z -> P [label="sigmoid σ(z)"];
+}
+```
+
+The formula $\sigma(z) = \frac{1}{1 + e^{-z}}$ is not an arbitrary curve chosen
+because it happens to look like an S. It is the exact algebraic inverse of
+log-odds.
+
+```{python}
+#| label: fig-sigmoid
+#| fig-cap: "The logistic (sigmoid) curve maps any real-valued log-odds score z to a probability between 0 and 1."
+z = np.linspace(-7, 7, 300)
+landmark_z = np.array([-4.60, -2.20, 0.0, 2.20, 4.60])
+
+fig = go.Figure()
+fig.add_hline(y=0.5, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+fig.add_vline(x=0.0, line={"color": NEUTRAL, "dash": "dot", "width": 1})
+fig.add_scatter(x=z, y=expit(z), mode="lines", name="σ(z)",
+                line={"color": COLORS[0], "width": 2.5})
+fig.add_scatter(x=landmark_z, y=expit(landmark_z), mode="markers",
+                name="landmarks (1%, 10%, 50%, 90%, 99%)",
+                marker={"color": COLORS[1], "size": 8})
+fig.update_layout(xaxis_title="linear score z (log-odds)", yaxis_title="probability σ(z)",
+                  yaxis_range=[-0.03, 1.03])
+show(fig)
+```
+
+Notice how @fig-sigmoid mirrors @fig-log-odds:
+
+- At $z = 0$, $e^{0} = 1$, so $\sigma(0) = \frac{1}{1 + 1} = 0.50$.
+- Large positive scores ($z \to +\infty$) make $e^{-z} \to 0$, smoothly
+  approaching $1$ without ever exceeding it.
+- Large negative scores ($z \to -\infty$) make $e^{-z} \to +\infty$, smoothly
+  approaching $0$ without ever crossing below it.
+- Around $z = 0$, the curve is steepest (slope $\frac{1}{4}$); in the tails,
+  the curve flattens out because moving from 99% to 99.9% requires a full
+  $10\times$ jump in odds.
+
+## 4. Scaling properties: what $w$ and $b$ actually do
+
+In linear regression, adding $1$ to $x$ adds $w$ directly to the prediction. In
+logistic regression, adding $1$ to $x$ adds $w$ to the **log-odds**—which
+**multiplies the odds** by $e^{w}$:
+
+$$
+\text{odds}(x + 1) = e^{w(x + 1) + b} = e^{w} \cdot e^{w x + b} = e^{w} \cdot \text{odds}(x).
+$$
+
+Two practical rules of thumb fall straight out of this property:
+
+- **Doubling the odds takes $+0.69$ in log-odds.** Because $\ln 2 \approx 0.693$,
+  adding $0.693$ to $z$ doubles the odds anywhere on the curve: $1\text{:1}$
+  ($50\%$) becomes $2\text{:1}$ ($66.7\%$), and $1\text{:1000}$ ($0.10\%$)
+  becomes $2\text{:1000}$ ($0.20\%$). *(Classic credit scorecards use this exact
+  rule, scaling points so that every 20 or 40 points doubles the odds of
+  repayment.)*
+- **At rare fraud rates, multiplying odds nearly multiplies probability.** When
+  $p$ is tiny—say $p = 0.001$ ($0.1\%$)—the denominator $1 - p = 0.999$ is
+  almost $1$, so $\text{odds} \approx p$. At the low-probability tail, a shift
+  of $+\ln 3 \approx 1.10$ in $z$ roughly triples the predicted probability
+  (from $0.1\%$ to $0.3\%$).
+
+Geometrically, $w$ and $b$ shape the S-curve in two distinct ways:
+
+```{python}
+#| label: fig-scaling
+#| fig-cap: "Left: the slope w controls steepness (how sharply probability transitions). Right: the intercept b shifts the curve left or right (changing the baseline rate)."
+x_s = np.linspace(-5, 5, 300)
+
+fig = make_subplots(rows=1, cols=2,
+                    subplot_titles=("Changing slope w (with b = 0)",
+                                    "Changing intercept b (with w = 1)"))
+
+for w_val, colour in [(0.5, COLORS[2]), (1.0, COLORS[0]), (2.5, COLORS[1])]:
+    fig.add_scatter(x=x_s, y=expit(w_val * x_s), mode="lines",
+                    name=f"w = {w_val}", line={"color": colour, "width": 2.2},
+                    row=1, col=1)
+
+for b_val, colour in [(-2.0, COLORS[2]), (0.0, COLORS[0]), (2.0, COLORS[1])]:
+    fig.add_scatter(x=x_s, y=expit(x_s + b_val), mode="lines",
+                    name=f"b = {b_val:+.0f}", line={"color": colour, "width": 2.2, "dash": "solid"},
+                    row=1, col=2)
+
+for col in (1, 2):
+    fig.add_hline(y=0.5, line={"color": NEUTRAL, "dash": "dot", "width": 1}, row=1, col=col)
+    fig.update_xaxes(title_text="input x", row=1, col=col)
+
+fig.update_yaxes(title_text="probability p", range=[-0.03, 1.03], row=1, col=1)
+fig.update_yaxes(range=[-0.03, 1.03], row=1, col=2)
+show(fig, width=760, height=380)
+```
+
+- **The weight $w$ controls steepness (confidence).** A large $w$ turns a small
+  change in $x$ into a decisive swing from near $0$ to near $1$. A small $w$
+  produces a gradual, cautious transition. When $w = 0$, the feature carries no
+  information and the curve becomes flat.
+- **The intercept $b$ shifts the baseline probability.** Raising $b$ pushes the
+  curve left (so a high probability is reached earlier) and lifts predicted
+  probabilities everywhere. Notice that the $50\%$ crossing ($\sigma(z) = 0.5$,
+  meaning $z = 0$) sits at $x = -b / w$.
+
+*(In the calibration notebooks that follow, **Platt scaling** uses this exact
+pair of knobs—applying a slope $a$ to fix an over-confident or under-confident
+steepness, and an intercept $b$ to align the overall fraud rate.)*
+
+## 5. Fitting $w$ and $b$: why we search iteratively, and which loss works
+
+Every pair of numbers $(w, b)$ defines a different S-curve
+$p(x) = \sigma(w x + b)$. Given $n$ historical examples
+$(x_1, y_1), \dots, (x_n, y_n)$ where each outcome $y_i$ is $0$ or $1$, fitting
+the model comes down to two questions:
+
+1. **How do we score a candidate curve?** We need a **loss function**
+   $\mathcal{L}(w, b)$ that measures how badly a pair $(w, b)$ disagrees with
+   the observed $0/1$ outcomes (smaller is better).
+2. **How do we find the $(w, b)$ with the lowest loss?** Can we solve for
+   $(w, b)$ in one step with an algebraic formula—as we do in standard linear
+   regression—or do we have to search for it step by step?
+
+Walking through the three natural candidates in order shows why logistic
+regression uses an iterative search paired with **log loss**.
+
+### Option 1: transform $y$ to log-odds and use linear regression's closed-form formula
+
+In standard linear regression ($\hat{y}_i = w x_i + b$), minimizing average
+squared error $\frac{1}{n}\sum (y_i - (w x_i + b))^2$ has a **closed-form
+formula**: setting the derivatives with respect to $w$ and $b$ to zero produces
+two linear equations in two unknowns, which algebra solves in a single step.
+
+Since our model says $\ln\frac{p}{1 - p} = w x + b$, it is tempting to convert
+each observed label $y_i$ into a log-odds $\ln\frac{y_i}{1 - y_i}$ and plug
+those numbers straight into linear regression's closed-form formula.
+
+**Why it fails.** We never observe true probabilities on individual rows—only
+$y_i = 0$ or $y_i = 1$:
+
+- when $y_i = 1$, $\ln\frac{1}{1 - 1} = \ln\frac{1}{0} = +\infty$;
+- when $y_i = 0$, $\ln\frac{0}{1 - 0} = \ln 0 = -\infty$.
+
+Individual yes/no outcomes do not have finite log-odds, so we cannot linearize
+the labels beforehand. Instead, we must compare the S-curve
+$p_i = \sigma(w x_i + b)$ directly against the $0/1$ outcomes. And once $w$ and
+$b$ sit *inside* the exponential $\frac{1}{1 + e^{-(w x_i + b)}}$, setting
+derivatives to zero produces sums of exponentials where **no algebraic formula
+can isolate $w$ and $b$ on one side**.
+
+**What this forces: iterative downhill search on a loss surface.** To see how
+an iterative search works on our dataset, we switch from **data space $(x, y)$**
+to **parameter space $(w, b)$**:
+
+- **Defining the loss surface $\mathcal{L}(w, b)$.** Once collected, the $n$
+  observed pairs $(x_1, y_1), \dots, (x_n, y_n)$ are held **completely fixed**.
+  Pick any single candidate pair $(w, b)$: for each input $x_i$ it predicts a
+  probability $p_i(w, b) = \sigma(w x_i + b)$, compares that prediction against
+  $y_i$ with a single-point penalty $\ell(p_i, y_i)$, and averages all $n$
+  penalties into one number:
+  $$
+  \mathcal{L}(w, b) = \frac{1}{n}\sum_{i=1}^{n} \ell\bigl(\sigma(w x_i + b),\, y_i\bigr).
+  $$
+  That function $(w, b) \mapsto \mathcal{L}(w, b)$ is the **loss surface**. Its
+  two horizontal axes are the candidate slope $w$ and candidate intercept $b$
+  (so every point on the floor represents an entire S-curve), and its height is
+  that curve's average penalty across all $n$ data pairs.
+- **Defining the gradient $\nabla \mathcal{L}(w, b)$.** Because we have two
+  parameters to adjust, the slope at any point $(w, b)$ on the surface has two
+  components—how fast the average loss rises when we nudge $w$ (holding $b$ and
+  the data fixed) and when we nudge $b$ (holding $w$ and the data fixed):
+  $$
+  \nabla \mathcal{L}(w, b) =
+  \begin{pmatrix}
+  \dfrac{\partial \mathcal{L}}{\partial w} \\[8pt]
+  \dfrac{\partial \mathcal{L}}{\partial b}
+  \end{pmatrix}.
+  $$
+  Because the derivative of an average is just the average of the derivatives,
+  each data pair $(x_i, y_i)$ contributes one term to $\frac{\partial \mathcal{L}}{\partial w}$
+  and one term to $\frac{\partial \mathcal{L}}{\partial b}$.
+- **Stepping downhill.** The gradient vector points in the direction of steepest
+  *uphill* climb on the $(w, b)$ floor. Gradient descent starts at a simple
+  guess such as $(w = 0, b = 0)$ (which predicts $p_i = 0.50$ everywhere) and
+  repeatedly steps a small fraction $\eta$ in the opposite (*downhill*)
+  direction until both partial derivatives reach zero:
+  $$
+  w_{\text{new}} = w - \eta\,\frac{\partial \mathcal{L}}{\partial w},
+  \qquad
+  b_{\text{new}} = b - \eta\,\frac{\partial \mathcal{L}}{\partial b}.
+  $$
+
+Once we rely on stepping downhill, **the geometry of the loss surface becomes
+critical**. If a loss function creates flat plateaus or extra valleys, an
+iterative search can stall or get stuck in the wrong place. If the loss surface
+is a single smooth bowl, stepping downhill is guaranteed to find the unique
+best $(w, b)$.
+
+### Option 2: minimize squared error on the probabilities
+
+What if we keep linear regression's squared-error yardstick—applied directly to
+the sigmoid probabilities $p_i = \sigma(w x_i + b)$—and minimize it
+iteratively?
+
+$$
+\mathcal{L}_{\text{sq}}(w, b) = \frac{1}{n}\sum_{i=1}^{n} \bigl(p_i - y_i\bigr)^2,
+\qquad p_i = \sigma(w x_i + b).
+$$
+
+Every term now stays finite between $0$ and $1$ (this average is the **Brier
+score** used later to evaluate probabilities). Using the chain rule—together
+with the sigmoid derivative $\frac{d\sigma(z)}{dz} = p_i(1 - p_i)$,
+$\frac{\partial z_i}{\partial w} = x_i$, and $\frac{\partial z_i}{\partial b} = 1$—its
+gradient components across our $n$ pairs are:
+
+$$
+\frac{\partial \mathcal{L}_{\text{sq}}}{\partial w}
+= \frac{1}{n}\sum_{i=1}^{n} 2\,(p_i - y_i)\,p_i(1 - p_i)\,x_i,
+\qquad
+\frac{\partial \mathcal{L}_{\text{sq}}}{\partial b}
+= \frac{1}{n}\sum_{i=1}^{n} 2\,(p_i - y_i)\,p_i(1 - p_i).
+$$
+
+For *fitting* $w$ and $b$, this formula exposes two serious flaws:
+
+1. **It barely distinguishes "unlikely" from "impossible".** Suppose a takeover
+   occurs ($y_i = 1$). Predicting $p_i = 0.01$ gives squared error
+   $(0.01 - 1)^2 = 0.9801$; predicting $p_i = 0.0001$—claiming the event was a
+   hundred times less likely—gives $(0.0001 - 1)^2 = 0.9998$. Squared error
+   caps out at $1$, so it stops caring how extreme a wrong prediction becomes.
+2. **The $p_i(1 - p_i)$ factor creates flat plateaus that stall gradient
+   descent.** Suppose our current $(w, b)$ is confidently wrong on observation
+   $i$: say $y_i = 0$, while $p_i = 0.999$. The error $(p_i - y_i) = 0.999$ is
+   huge, **but $p_i(1 - p_i) = 0.999 \times 0.001 \approx 0.001$ crushes that
+   point's gradient contribution near zero**. On the $(w, b)$ surface this
+   creates wide **flat shelves** where gradient steps barely move (and on
+   datasets with outliers, the surface is not even guaranteed to be a single
+   bowl).
+
+### Option 3: maximize the probability of what actually happened (log loss)
+
+Basic probability suggests a more natural yardstick: **choose $(w, b)$ to
+maximize the probability assigned to the outcomes that actually occurred**.
+
+For a single observation, the probability our curve assigned to what really
+happened is:
+
+- $p_i$ when the event happened ($y_i = 1$);
+- $1 - p_i$ when the event did not happen ($y_i = 0$).
+
+Across independent observations, the probability of seeing the entire dataset
+is the product of those numbers. Because products of hundreds of probabilities
+shrink to tiny decimals—and optimization conventionally *minimizes* a
+penalty—we take the average of their **negative logarithms**. That turns the
+product into a clean sum called **log loss** (or binary cross-entropy):
+
+$$
+\mathcal{L}(w, b) = -\frac{1}{n}\sum_{i=1}^{n}
+\Bigl[\,y_i \ln p_i + (1 - y_i)\ln(1 - p_i)\,\Bigr],
+\qquad p_i = \sigma(w x_i + b).
+$$
+
+Here $y_i \in \{0, 1\}$ acts as a switch: when $y_i = 1$, only $-\ln p_i$
+remains; when $y_i = 0$, only $-\ln(1 - p_i)$ remains.
+
+```{python}
+#| label: fig-logloss
+#| fig-cap: "Single-example penalty under log loss (solid) versus squared error (dashed). Squared error caps out at 1; log loss keeps rising when a prediction is confidently wrong."
+p_loss = np.linspace(0.01, 0.99, 300)
+
+fig = go.Figure()
+fig.add_scatter(x=p_loss, y=-np.log(p_loss), mode="lines",
+                name="log loss when y = 1:  −ln(p)",
+                line={"color": COLORS[1], "width": 2.5})
+fig.add_scatter(x=p_loss, y=-np.log(1 - p_loss), mode="lines",
+                name="log loss when y = 0:  −ln(1 − p)",
+                line={"color": COLORS[0], "width": 2.5})
+fig.add_scatter(x=p_loss, y=(1 - p_loss) ** 2, mode="lines",
+                name="squared error when y = 1:  (1 − p)²",
+                line={"color": COLORS[1], "width": 2, "dash": "dash"})
+fig.add_scatter(x=p_loss, y=p_loss ** 2, mode="lines",
+                name="squared error when y = 0:  p²",
+                line={"color": COLORS[0], "width": 2, "dash": "dash"})
+fig.update_layout(xaxis_title="predicted probability p", yaxis_title="penalty on one example",
+                  xaxis_range=[0, 1], yaxis_range=[0, 4.7])
+show(fig)
+```
+
+@fig-logloss shows how log loss fixes the first flaw of squared error: while
+the dashed squared-error curve flattens out near $1$, $-\ln p$ rises steeply
+without bound ($4.61$ at $p = 0.01$, $9.21$ at $p = 0.0001$, adding $\ln 10 \approx 2.30$
+for every tenfold understatement of risk).
+
+Log loss also fixes the second flaw—the flat shelves in the gradient. For a
+single point, differentiating $\ell_i = -[y_i \ln p_i + (1 - y_i)\ln(1 - p_i)]$
+with respect to $p_i$ gives $\frac{p_i - y_i}{p_i(1 - p_i)}$. When the chain
+rule multiplies that by the sigmoid derivative $\frac{dp_i}{dz_i} = p_i(1 - p_i)$,
+**the $p_i(1 - p_i)$ terms cancel out completely**, leaving gradients with the
+exact same simple form as linear regression—**average prediction error times
+input**:
+
+$$
+\frac{\partial \mathcal{L}}{\partial w} = \frac{1}{n}\sum_{i=1}^{n} (p_i - y_i)\,x_i,
+\qquad
+\frac{\partial \mathcal{L}}{\partial b} = \frac{1}{n}\sum_{i=1}^{n} (p_i - y_i).
+$$
+
+Every pair $(x_i, y_i)$ now pulls $w$ and $b$ in direct proportion to its raw
+prediction error $(p_i - y_i)$, with no $p_i(1 - p_i)$ factor silencing big
+mistakes. Two properties follow directly:
+
+1. **A strictly convex, single-bottomed bowl.** The log-loss surface curves
+   upward everywhere, with **no flat shelves and no local minima**. Iterative
+   descent reaches the same global minimum no matter where it starts.
+2. **Built-in average calibration.** At the bottom of the bowl,
+   $\frac{\partial \mathcal{L}}{\partial b} = 0$, which forces
+   $\frac{1}{n}\sum p_i = \frac{1}{n}\sum y_i$: the average predicted
+   probability automatically matches the observed event rate.
+
+@fig-loss-surface compares the two surfaces side by side on our 1-D dataset,
+tracing 80 steps of gradient descent from both $(0, 0)$ and a poor starting
+guess $(-3.0, 1.5)$:
+
+```{python}
+#| label: fig-loss-surface
+#| fig-cap: "Squared-error surface (left) versus log-loss bowl (right) over (w, b), tracing 80 gradient-descent steps from (0, 0) and from a poor guess (−3, 1.5). Squared error stalls on its flat upper-left shelf; log loss rolls cleanly into the unique minimum from both starts."
+w_grid = np.linspace(-3.3, 2.7, 95)
+b_grid = np.linspace(-2.2, 2.0, 95)
+W, B = np.meshgrid(w_grid, b_grid)
+
+Z_scores = W[..., None] * x_1d + B[..., None]
+P_grid = expit(Z_scores)
+sq_surface = np.mean((P_grid - y_1d) ** 2, axis=-1)
+log_surface = np.mean(np.logaddexp(0.0, Z_scores) - y_1d * Z_scores, axis=-1)
+
+
+def trace_gd(start_w, start_b, loss_kind, steps=80, lr=0.8):
+    ws, bs = start_w, start_b
+    pw, pb = [ws], [bs]
+    for _ in range(steps):
+        p = expit(ws * x_1d + bs)
+        factor = 2.0 * (p - y_1d) * p * (1.0 - p) if loss_kind == "sq" else (p - y_1d)
+        ws -= lr * float(np.mean(factor * x_1d))
+        bs -= lr * float(np.mean(factor))
+        pw.append(ws)
+        pb.append(bs)
+    return pw, pb
+
+
+clf_1d = LogisticRegression(C=np.inf).fit(x_1d.reshape(-1, 1), y_1d)
+w_hat, b_hat = float(clf_1d.coef_[0, 0]), float(clf_1d.intercept_[0])
+
+fig = make_subplots(rows=1, cols=2,
+                    subplot_titles=("Option 2: Squared error (flat shelf)",
+                                    "Option 3: Log loss (single convex bowl)"))
+
+for col, surface, kind in [(1, sq_surface, "sq"), (2, log_surface, "log")]:
+    fig.add_contour(x=w_grid, y=b_grid, z=surface, colorscale="Blues_r",
+                    contours={"coloring": "fill", "showlabels": False},
+                    ncontours=16, showscale=False, opacity=0.85, row=1, col=col)
+    for (sw, sb), label_txt, colour in [
+        ((0.0, 0.0), "path from (0, 0)", COLORS[1]),
+        ((-3.0, 1.5), "path from (−3, 1.5)", COLORS[2]),
+    ]:
+        pw, pb = trace_gd(sw, sb, kind)
+        fig.add_scatter(x=pw, y=pb, mode="lines+markers", name=label_txt,
+                        showlegend=(col == 1),
+                        line={"color": colour, "width": 2.2},
+                        marker={"color": colour, "size": 4}, row=1, col=col)
+    fig.update_xaxes(title_text="slope w", row=1, col=col)
+
+fig.add_scatter(x=[w_hat], y=[b_hat], mode="markers",
+                name=f"log-loss minimum ({w_hat:.2f}, {b_hat:.2f})",
+                marker={"color": "#111111", "symbol": "star", "size": 12},
+                row=1, col=2)
+fig.update_yaxes(title_text="intercept b", row=1, col=1)
+show(fig, width=780, height=400)
+```
+
+Putting the log-loss minimum ($w =$ `{python} f"{w_hat:.2f}"`,
+$b =$ `{python} f"{b_hat:.2f}"`) back onto our original 1-D dataset replaces
+the broken straight line of @fig-linear-fail with a smooth probability curve
+that tracks the observed takeover rate across every bin:
+
+```{python}
+#| label: fig-1d-fit
+#| fig-cap: "The fitted logistic curve stays strictly inside (0, 1) and tracks the observed fraction of takeovers in each bin."
+bins_1d = (
+    pd.DataFrame({"x": x_1d, "y": y_1d})
+    .assign(band=lambda d: pd.qcut(d["x"], 8))
+    .groupby("band", observed=True)
+    .agg(x_mean=("x", "mean"), rate=("y", "mean"))
+)
+
+fig = go.Figure()
+for label, name, colour in [(0, "genuine (y = 0)", COLORS[0]), (1, "takeover (y = 1)", COLORS[1])]:
+    mask = y_1d == label
+    fig.add_scatter(x=x_1d[mask], y=y_1d[mask] + jitter[mask], mode="markers",
+                    name=name, marker={"color": colour, "size": 6, "opacity": 0.45})
+
+fig.add_scatter(x=bins_1d["x_mean"], y=bins_1d["rate"], mode="markers",
+                name="observed rate (8 bins)",
+                marker={"color": "#222222", "symbol": "diamond", "size": 9})
+fig.add_scatter(x=grid_x, y=expit(w_hat * grid_x + b_hat), mode="lines",
+                name="logistic regression", line={"color": COLORS[1], "width": 2.8})
+fig.update_layout(xaxis_title="risk signal x", yaxis_title="takeover probability",
+                  yaxis_range=[-0.08, 1.08])
+show(fig)
+```
+
+## 6. Multiple features and linear decision boundaries
+
+Moving from one input $x$ to a vector of features $x = (x_1, x_2, \dots, x_d)$
+changes only the linear score—exactly as in multiple linear regression:
+
+$$
+z = w_1 x_1 + w_2 x_2 + \dots + w_d x_d + b = w^\top x + b,
+\qquad
+P(y = 1 \mid x) = \sigma(w^\top x + b).
+$$
+
+Where does the model assign a constant probability $p_0$? Wherever the linear
+score equals the matching log-odds $z_0 = \ln\frac{p_0}{1 - p_0}$:
+
+$$
+w_1 x_1 + w_2 x_2 + b = z_0.
+$$
+
+In two dimensions, that equation is a **straight line** (and in higher
+dimensions, a flat hyperplane):
+
+- The **$50\%$ decision boundary** ($p_0 = 0.50$) is the line $w_1 x_1 + w_2 x_2 + b = 0$.
+- Every other probability contour—$10\%$, $25\%$, $75\%$, $90\%$—is a **parallel
+  straight line**, shifted by its log-odds $z_0$. Moving your action threshold
+  from $50\%$ down to $10\%$ simply slides that line parallel to itself into
+  lower-risk territory.
 
 ```{python}
 #| label: fit
 data = two_gaussians(n=200, separation=2.5)
-X, y = data[["x1", "x2"]].to_numpy(), data["y"].to_numpy()
+# Rotate the two blobs so both features carry weight.
+rotation = np.array([[0.8, 0.6], [-0.6, 0.8]])
+X = data[["x1", "x2"]].to_numpy() @ rotation
+y = data["y"].to_numpy()
 model = LogisticRegression().fit(X, y)
 (w1, w2), b = model.coef_[0], model.intercept_[0]
 ```
 
 ```{python}
 #| label: fig-boundary
-#| fig-cap: "Fitted decision boundary on two Gaussian classes."
-x1 = np.array([X[:, 0].min(), X[:, 0].max()])
+#| fig-cap: "Fitted logistic regression on two 2-D classes: the 50% decision boundary (dashed) and parallel 10% and 90% probability contours."
+x1_min, x1_max = X[:, 0].min() - 0.3, X[:, 0].max() + 0.3
+x2_min, x2_max = X[:, 1].min() - 0.5, X[:, 1].max() + 0.5
+x1_ends = np.array([x1_min, x1_max])
+
 fig = go.Figure()
-for label, name in [(0, "negative"), (1, "positive")]:
+for label, name, colour in [(0, "genuine (y = 0)", COLORS[0]), (1, "takeover (y = 1)", COLORS[1])]:
     pts = X[y == label]
-    fig.add_scatter(x=pts[:, 0], y=pts[:, 1], mode="markers", name=name, opacity=0.7)
-fig.add_scatter(x=x1, y=-(w1 * x1 + b) / w2, mode="lines", name="boundary",
-                line=dict(color="black", dash="dash"))
-fig.update_layout(xaxis_title="x₁", yaxis_title="x₂",
-                  yaxis_range=[X[:, 1].min() - 0.5, X[:, 1].max() + 0.5])
+    fig.add_scatter(x=pts[:, 0], y=pts[:, 1], mode="markers", name=name,
+                    marker={"color": colour, "size": 6, "opacity": 0.65})
+
+for p_level, dash, width, label_txt in [
+    (0.10, "dot", 1.5, "p = 10% (z = −2.20)"),
+    (0.50, "dash", 2.5, "p = 50% boundary (z = 0)"),
+    (0.90, "dot", 1.5, "p = 90% (z = +2.20)"),
+]:
+    z_level = float(logit(np.array(p_level)))
+    x2_line = -(w1 * x1_ends + b - z_level) / w2
+    fig.add_scatter(x=x1_ends, y=x2_line, mode="lines", name=label_txt,
+                    line={"color": "#222222", "dash": dash, "width": width})
+
+fig.update_layout(xaxis_title="feature x₁", yaxis_title="feature x₂",
+                  xaxis_range=[x1_min, x1_max], yaxis_range=[x2_min, x2_max])
 show(fig)
 ```
 
-The fitted model reaches a training accuracy of
-`{python} f"{model.score(X, y):.1%}"`.
+On this dataset the fitted $50\%$ boundary reaches a classification accuracy of
+`{python} f"{model.score(X, y):.1%}"`—and, more importantly for everything that
+follows in this repository, every point in the plane carries a well-defined
+probability whose log-odds vary linearly with distance from that boundary.

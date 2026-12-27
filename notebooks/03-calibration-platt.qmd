@@ -1,6 +1,6 @@
 ---
-title: "Calibration 2: Platt scaling on a black-box model"
-description: "The simplest calibration of an ATO score, and how to serve it in production."
+title: "Calibration 2: Platt scaling for point-in-time models"
+description: "Calibrating single-checkpoint tabular ATO models as a black box, and serving them in production."
 jupyter: python3   # the project venv; must be set per notebook
 ---
 
@@ -19,20 +19,38 @@ from classifiers.plotting import NEUTRAL
 
 The [first notebook](02-calibration-why.qmd) explained why an account takeover
 (ATO) model needs to return probabilities and not only a ranking. This one
-restores calibration in the simplest setting, and then turns the correction
-into something that can run in production.
+restores calibration in the simplest real-world setting—point-in-time ATO
+assessment with a tabular model—and turns that correction into something that
+can run in production.
 
-## Platt scaling on a black-box model
+## Platt scaling on a point-in-time black-box model
 
-We now fix a miscalibrated score in the simplest way there is. The ATO model
-is treated as a black box: it may be a large transformer reading the whole
-sequence of events in an episode, but we never look inside. All we use is the
-score it returns and, once the truth is known, whether the episode was a
-takeover.
+Many production ATO models fire at one fixed checkpoint in the customer journey
+and return a single score from a tabular feature snapshot. Two familiar
+examples are our XGBoost models **Auth Confidence**, which scores ATO risk at
+login, and **Single Digital Payment v2 (SDPv2)**, which scores ATO risk right
+before a money movement.
 
-To keep the pictures readable this first example is deliberately unrealistic
-in one respect: about one episode in eight is a takeover. Rare events, and the
-other complications of real data, come in the next notebook.
+In this point-in-time setting, we can treat the underlying classifier as a pure
+black box and keep calibration cleanly separated from it, both when fitting and
+when serving. We never look inside the trees or the features; all we use is the
+score the model returns at that checkpoint and, once the truth is known,
+whether the episode was a takeover.
+
+*(For a continuous transformer that scores an episode event by event across the
+journey, a generic post-hoc layer on top of an opaque black box is no longer
+enough—its calibration architecture looks a bit different, and we will cover it
+in a later notebook.)*
+
+In production, takeover rates are much lower—**Auth Confidence**, for example,
+sees roughly 300 million login attempts and 300,000 labelled ATO attempts a
+month (about 0.1%). At that volume, class imbalance is not a statistical
+obstacle for fitting Platt scaling, because precision depends on the *number*
+of confirmed takeovers rather than their share of traffic. The simulation below
+uses a higher ~12% rate purely for plotting: on a standard ten-decile linear
+`[0, 1]` chart, a 0.1% base rate crowds every calibrated decile into the
+bottom-left corner (the next notebook switches to log-odds axes to show rare
+rates directly).
 
 ### A simulated black box
 
@@ -207,13 +225,19 @@ of the probabilities, which is what the Brier score and log loss measure.
 
 ### What this needed, and what it ignored
 
-The whole procedure used two things: the scores of a set of episodes and their
-eventual outcomes. It did not need the model, its features or its training
-data, which is why it applies unchanged to any model.
+The whole procedure used two things: the scores returned at a checkpoint and
+the eventual outcomes of those episodes. It did not need the model, its
+features or its training data, which is why it applies unchanged to any
+point-in-time tabular model—whether **Auth Confidence** at login or **SDPv2**
+before a payment.
 
 It also took several things for granted:
 
-- that takeovers are common enough to estimate rates easily;
+- that the model evaluates a single fixed checkpoint rather than emitting a
+  continuous stream of correlated scores across an episode;
+- that the fitting window contains enough confirmed takeovers (plentiful at
+  **Auth Confidence** scale, and only a constraint in thin channel slices or
+  short emergency windows);
 - that the distortion is a simple stretch and shift in log-odds, which Platt
   scaling can undo exactly;
 - that the episodes used for fitting resemble the ones the correction will be
@@ -431,8 +455,11 @@ change in workload.
 
 ## What comes next
 
-This notebook assumed a black box that returns one score per episode, a
-distortion that Platt scaling can undo exactly, and decisions taken at a few
-fixed thresholds. The next notebook,
+This notebook focused on point-in-time tabular models (such as **Auth
+Confidence** or **SDPv2**) where a single score per checkpoint lets calibration
+sit on top of a black box, assuming a simple log-odds distortion and decisions
+taken at a few fixed thresholds. The next notebook,
 [The full score range and a transformer model](04-calibration-transformer.qmd),
-drops each of these in turn.
+drops those simplifying assumptions—covering expected-value decisions across
+the whole score range and how the calibration architecture changes for a
+continuous transformer.
