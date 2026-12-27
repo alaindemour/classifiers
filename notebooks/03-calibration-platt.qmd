@@ -1,5 +1,5 @@
 ---
-title: "Calibration 2: Platt scaling for point-in-time models"
+title: "Calibration 2: Platt scaling for point-in-time XGBoost models"
 description: "Calibrating single-checkpoint tabular ATO models as a black box, and serving them in production."
 jupyter: python3   # the project venv; must be set per notebook
 ---
