@@ -122,10 +122,28 @@ wrong scale. It corrects the scale with two numbers.
 3. Choose $a$ and $b$ so that these probabilities best match the observed
    outcomes.
 
-Step 3 is a logistic regression with a single input, the log-odds of the
-score, and the takeover label as its target. The slope $a$ stretches or
-compresses the scores: a value below 1 pulls over-confident scores back towards
-the middle. The intercept $b$ moves them all up or down together.
+Step 3 is a 1-D [logistic regression](01-logistic-regression.qmd) with the
+log-odds $\ell$ as its input and the takeover label as its target. The slope
+$a$ stretches or compresses the scores: a value below $1$ pulls over-confident
+scores back towards the middle. The intercept $b$ moves them all up or down
+together.
+
+**Why Step 1 matters (why not feed $s \in [0, 1]$ straight into logistic
+regression?).** Platt's original 1999 method calibrated SVMs, whose raw output
+was already an unbounded margin in $(-\infty, +\infty)$. A classifier trained
+with cross-entropy—such as an XGBoost model configured to return probabilities—has
+*already* compressed its score through a sigmoid into $[0, 1]$. Feeding $s$
+directly into $\sigma(a \cdot s + b)$ puts a second sigmoid on top of $[0, 1]$:
+it cannot even leave an already-calibrated model alone (no $a$ and $b$ satisfy
+$\sigma(a \cdot s + b) = s$), it crushes the fraud tails together ($s = 0.0001$
+and $s = 0.01$ sit less than $0.01$ apart despite a $100\times$ difference in
+risk), and it cannot undo downsampling, which shifts log-odds rather than
+probabilities. Converting $s$ back to $\ell \in (-\infty, +\infty)$ first
+undoes that compression so $a = 1, b = 0$ leaves a calibrated model untouched
+and tail differences stay separated. *(Where you control the model interface—for
+instance `output_margin=True` in XGBoost—passing the raw pre-sigmoid log-odds
+directly skips the `sigmoid → logit` round-trip and avoids floating-point
+rounding near $0$ and $1$.)*
 
 The fit uses episodes kept aside for the purpose, and the result is checked on
 episodes the fit has not seen.
