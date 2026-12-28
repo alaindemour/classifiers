@@ -125,7 +125,7 @@ $0.25$ sit at very different distances from $1$.
 
 Taking the natural logarithm of the odds removes the lower floor and makes the
 scale completely symmetric around zero. This quantity is called the
-**log-odds** (or **logit**):
+**log-odds** (often called a *logit* in machine-learning libraries):
 
 $$
 \ell = \ln\!\left(\frac{p}{1 - p}\right).

@@ -49,8 +49,8 @@ obstacle for fitting Platt scaling, because precision depends on the *number*
 of confirmed takeovers rather than their share of traffic. The simulation below
 uses a higher ~12% rate purely for plotting: on a standard ten-decile linear
 `[0, 1]` chart, a 0.1% base rate crowds every calibrated decile into the
-bottom-left corner (the next notebook switches to log-odds axes to show rare
-rates directly).
+bottom-left corner (the [full-range working notes](05-calibration-full-range.qmd)
+switch to log-odds axes to show rare rates directly).
 
 ### A simulated black box
 
@@ -114,7 +114,7 @@ is what "too extreme" means: high scores are too high and low scores too low.
 Platt scaling assumes the black box has the right idea but expresses it on the
 wrong scale. It corrects the scale with two numbers.
 
-1. Convert each score to log-odds: $\ell = \ln \dfrac{s}{1 - s}$.
+1. Convert each uncalibrated score to uncalibrated log-odds: $\ell = \ln \dfrac{s}{1 - s}$.
 2. Model the calibrated probability as
    $$
    p = \sigma(a\,\ell + b), \qquad \sigma(t) = \frac{1}{1 + e^{-t}}.
@@ -123,27 +123,28 @@ wrong scale. It corrects the scale with two numbers.
    outcomes.
 
 Step 3 is a 1-D [logistic regression](01-logistic-regression.qmd) with the
-log-odds $\ell$ as its input and the takeover label as its target. The slope
-$a$ stretches or compresses the scores: a value below $1$ pulls over-confident
-scores back towards the middle. The intercept $b$ moves them all up or down
-together.
+uncalibrated log-odds $\ell$ as its input and the takeover label as its target.
+The slope $a$ stretches or compresses the scores: a value below $1$ pulls
+over-confident scores back towards the middle. The intercept $b$ moves them all
+up or down together.
 
 **Why Step 1 matters (why not feed $s \in [0, 1]$ straight into logistic
-regression?).** Platt's original 1999 method calibrated SVMs, whose raw output
-was already an unbounded margin in $(-\infty, +\infty)$. A classifier trained
-with cross-entropy—such as an XGBoost model configured to return probabilities—has
-*already* compressed its score through a sigmoid into $[0, 1]$. Feeding $s$
-directly into $\sigma(a \cdot s + b)$ puts a second sigmoid on top of $[0, 1]$:
-it cannot even leave an already-calibrated model alone (no $a$ and $b$ satisfy
-$\sigma(a \cdot s + b) = s$), it crushes the fraud tails together ($s = 0.0001$
-and $s = 0.01$ sit less than $0.01$ apart despite a $100\times$ difference in
-risk), and it cannot undo downsampling, which shifts log-odds rather than
-probabilities. Converting $s$ back to $\ell \in (-\infty, +\infty)$ first
-undoes that compression so $a = 1, b = 0$ leaves a calibrated model untouched
-and tail differences stay separated. *(Where you control the model interface—for
-instance `output_margin=True` in XGBoost—passing the raw pre-sigmoid log-odds
-directly skips the `sigmoid → logit` round-trip and avoids floating-point
-rounding near $0$ and $1$.)*
+regression?).** Platt's original 1999 method calibrated SVMs, whose uncalibrated
+output was already an unbounded margin in $(-\infty, +\infty)$. A classifier
+trained with cross-entropy—such as an XGBoost model configured to return
+probabilities—has *already* compressed its score through a sigmoid into
+$[0, 1]$. Feeding $s$ directly into $\sigma(a \cdot s + b)$ puts a second
+sigmoid on top of $[0, 1]$: it cannot even leave an already-calibrated model
+alone (no $a$ and $b$ satisfy $\sigma(a \cdot s + b) = s$), it crushes the
+fraud tails together ($s = 0.0001$ and $s = 0.01$ sit less than $0.01$ apart
+despite a $100\times$ difference in risk), and it cannot undo downsampling,
+which shifts log-odds rather than probabilities. Converting $s$ back to
+uncalibrated log-odds $\ell \in (-\infty, +\infty)$ first undoes that
+compression so $a = 1, b = 0$ leaves a calibrated model untouched and tail
+differences stay separated. *(Where you control the model interface—for
+instance `output_margin=True` in XGBoost—passing the pre-sigmoid uncalibrated
+log-odds directly skips the `sigmoid → log-odds` round-trip and avoids
+floating-point rounding near $0$ and $1$.)*
 
 The fit uses episodes kept aside for the purpose, and the result is checked on
 episodes the fit has not seen.
@@ -348,8 +349,8 @@ score. Three details matter more than the formula.
   the probability, with the version of the model and of the calibrator. The raw
   score must be logged: the next calibrator is fitted on raw scores, and they
   cannot be recovered from probabilities once the parameters have changed.
-- **It guards the edges.** A raw score of exactly 0 or 1 has infinite log-odds,
-  so scores are clipped slightly inside that range first.
+- **It guards the edges.** An uncalibrated score of exactly 0 or 1 has infinite
+  uncalibrated log-odds, so scores are clipped slightly inside that range first.
 - **It falls back safely.** An episode from a segment with no parameters of its
   own uses the default entry.
 
@@ -475,9 +476,9 @@ change in workload.
 
 This notebook focused on point-in-time tabular models (such as **Auth
 Confidence** or **SDPv2**) where a single score per checkpoint lets calibration
-sit on top of a black box, assuming a simple log-odds distortion and decisions
-taken at a few fixed thresholds. The next notebook,
-[The full score range and a transformer model](04-calibration-transformer.qmd),
-drops those simplifying assumptions—covering expected-value decisions across
-the whole score range and how the calibration architecture changes for a
-continuous transformer.
+sit on top of a black box. The next notebook,
+[Continuous transformer models](04-calibration-transformer.qmd),
+examines how the calibration architecture changes when a transformer scores an
+episode event by event (while exploratory simulations on full-range splines and
+per-channel sample sizes live in
+[Calibration notes: full score range, splines, and channel data](05-calibration-full-range.qmd)).
