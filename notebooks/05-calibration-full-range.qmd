@@ -1,0 +1,541 @@
+---
+title: "Calibration notes: full score range, splines, and channel data"
+description: "Exploratory analysis of break-even probabilities across amounts, non-linear calibration curves (splines and isotonic), and per-channel sample sizes."
+jupyter: python3   # the project venv; must be set per notebook
+---
+
+```{python}
+#| label: setup
+#| include: false
+import numpy as np
+import plotly.graph_objects as go
+from scipy.special import expit
+from sklearn.linear_model import LogisticRegression
+
+from classifiers import COLORS, logit, show
+
+MODEL_VERSION = "ato-model-7"          # illustrative
+```
+
+This standalone working notebook collects exploratory experiments separated out
+from the main calibration sequence ([point-in-time Platt scaling](03-calibration-platt.qmd)
+and [continuous transformer calibration](04-calibration-transformer.qmd)):
+testing whether calibration can be restricted to a narrow threshold band, when
+flexible curves (splines or isotonic regression) beat two-parameter Platt
+scaling, and how much data a single channel needs to estimate its own curve
+versus its own intercept level.
+
+## Where on the score range are decisions taken?
+
+The model and the decisions are built by two teams.
+
+- The **training team** builds the model. It answers to model governance,
+  which judges the model on ranking metrics such as ROC AUC over the whole
+  range of scores.
+- The **decision engines team** turns scores into actions. It builds an
+  economic optimisation under real-world constraints: the loss a takeover
+  would cause, the cost of friction, and the cost of customers abandoning.
+
+A natural first thought is that the decision engines team only needs accurate
+probabilities in a narrow band of the score, around its threshold, and that
+calibration could concentrate there. That holds for a rule with one fixed
+threshold, such as the call-centre queue. It does not hold for decisions based
+on expected value, and those are the reason for wanting probabilities in the
+first place.
+
+### The break-even probability depends on the amount
+
+Interrupting an episode is worthwhile when the loss it is expected to prevent
+exceeds the cost it is expected to impose on a genuine customer:
+
+$$
+p \cdot L \;>\; (1 - p) \cdot (c_{\text{friction}} + c_{\text{abandon}})
+$$
+
+where $p$ is the takeover probability, $L$ the loss if the takeover succeeds,
+$c_{\text{friction}}$ the cost of putting a genuine customer through the
+intervention, and $c_{\text{abandon}}$ the expected value lost when some of
+those customers give up. The break-even probability is
+
+$$
+p^* = \frac{c_{\text{friction}} + c_{\text{abandon}}}{c_{\text{friction}} + c_{\text{abandon}} + L}.
+$$
+
+The loss $L$ is different for every episode, and can change within an episode
+as the customer moves from browsing to a small payment to a large transfer. So
+there is not one threshold but one per amount. With an illustrative cost of
+\$5 for friction and abandonment together:
+
+```{python}
+#| label: break-even
+#| include: false
+COST = 5.0                                  # friction plus abandonment, illustrative
+
+
+def break_even(amount):
+    return COST / (COST + amount)
+```
+
+| Amount at risk | Break-even probability |
+|---------------:|-----------------------:|
+| \$50           | `{python} f"{break_even(50):.1%}"` |
+| \$500          | `{python} f"{break_even(500):.1%}"` |
+| \$5,000        | `{python} f"{break_even(5_000):.2%}"` |
+| \$50,000       | `{python} f"{break_even(50_000):.2%}"` |
+
+: Break-even probability by amount at risk. {#tbl-break-even}
+
+Two things follow from @tbl-break-even.
+
+- **Decisions fall across the whole range.** The probabilities that matter
+  span three orders of magnitude, and which one applies to an episode depends
+  on what the customer does next. There is no narrow operating range to
+  calibrate for.
+- **Accuracy is needed in relative terms.** Expected loss is probability times
+  amount, so reporting 0.2% where the truth is 0.1% doubles it. An error of a
+  tenth of a percentage point is negligible at 30% and decisive at 0.1%, and
+  most of the large amounts are decided at low probabilities.
+
+### A black box whose distortion bends
+
+Platt scaling assumes the distortion is a straight line in log-odds. In the
+[point-in-time notebook](03-calibration-platt.qmd)'s example it was, by
+construction. Here the black box is given a more realistic flaw: it is accurate
+for ordinary episodes and increasingly over-confident for suspicious ones. In
+log-odds its distortion is a curve.
+
+Takeovers are also rarer than before, about one episode in fifty. That is
+still far more than in real traffic, but it puts enough episodes at low
+probabilities to study them. Each episode also has an amount at risk.
+
+```{python}
+#| label: bent-simulate
+rng = np.random.default_rng(1)
+n_bent = 2_000_000
+
+bent_log_odds = rng.normal(-5.5, 2.0, n_bent)
+bent_truth = expit(bent_log_odds)
+bent_y = rng.binomial(1, bent_truth)
+
+# Accurate at the bottom, over-confident higher up. Clipped to keep the log-odds finite.
+bent_x = np.clip(bent_log_odds + 3 * np.logaddexp(0, bent_log_odds + 3), logit(1e-6), -logit(1e-6))
+bent_score = expit(bent_x)
+
+amount = rng.lognormal(np.log(300), 1.5, n_bent)     # dollars at risk, median 300
+
+bent_fit = np.arange(n_bent) < n_bent // 2
+bent_check = ~bent_fit
+```
+
+Of the `{python} f"{n_bent:,}"` simulated episodes,
+`{python} f"{bent_y.mean():.1%}"` are takeovers, while the average raw score is
+`{python} f"{bent_score.mean():.2f}"`. Amounts at risk run from about
+\$`{python} f"{np.percentile(amount, 5):,.0f}"` to
+\$`{python} f"{np.percentile(amount, 95):,.0f}"` for nine episodes in ten.
+
+### A straight line over the whole range
+
+A Platt correction is fitted on half the episodes, as in the previous notebook.
+
+```{python}
+#| label: bent-platt
+import pandas as pd
+
+bent_platt = LogisticRegression(C=np.inf).fit(bent_x[bent_fit].reshape(-1, 1), bent_y[bent_fit])
+platt_p = bent_platt.predict_proba(bent_x.reshape(-1, 1))[:, 1]
+
+
+def log_odds_figure(curves):
+    """Observed takeover rates against the raw score, in log-odds, with fitted corrections."""
+    edges = np.arange(-14.0, 14.5, 0.75)
+    binned = (
+        pd.DataFrame({"x": bent_x[bent_fit], "y": bent_y[bent_fit]})
+        .assign(bin=lambda d: pd.cut(d["x"], edges))
+        .groupby("bin", observed=True)
+        .agg(x=("x", "mean"), rate=("y", "mean"), n=("y", "size"), hits=("y", "sum"))
+        .query("hits >= 20 and rate < 1")
+    )
+    line_x = np.linspace(binned["x"].min() - 0.5, binned["x"].max() + 0.5, 400)
+    x_ticks = [0.0001, 0.01, 0.5, 0.99, 0.9999]
+    y_ticks = [0.0001, 0.001, 0.01, 0.1, 0.5, 0.9]
+
+    fig = go.Figure()
+    for name, colour, predict in curves:
+        fig.add_scatter(x=line_x, y=logit(np.clip(predict(line_x), 1e-5, 1 - 1e-5)), mode="lines",
+                        name=name, line={"color": colour, "width": 2})
+    fig.add_scatter(x=binned["x"], y=logit(binned["rate"]), mode="markers",
+                    name="observed", marker={"color": "#333333", "size": 8})
+    fig.update_layout(
+        xaxis={"title": "raw score (log-odds scale)", "tickvals": logit(np.array(x_ticks)),
+               "ticktext": [str(t) for t in x_ticks]},
+        yaxis={"title": "takeover rate (log-odds scale)", "tickvals": logit(np.array(y_ticks)),
+               "ticktext": [f"{100 * t:g}%" for t in y_ticks]},
+    )
+    return fig
+```
+
+```{python}
+#| label: fig-bent-platt
+#| fig-cap: "Observed takeover rates against the raw score, both on log-odds scales, with the Platt correction."
+platt_curve = ("Platt scaling", COLORS[0],
+               lambda x: bent_platt.predict_proba(x.reshape(-1, 1))[:, 1])
+show(log_odds_figure([platt_curve]))
+```
+
+On these axes a Platt correction is a straight line, and the observed rates
+follow a curve. The line is a compromise: it crosses the curve twice, and is
+wrong on either side of each crossing.
+
+```{python}
+#| label: bent-platt-numbers
+#| include: false
+def near(p, width=0.1):
+    """Held-out episodes whose true probability is close to p."""
+    return bent_check & (np.abs(np.log(bent_truth / p)) < width)
+
+
+low, mid = near(0.001), near(0.03)
+```
+
+The simulation knows each episode's true probability, so the error can be read
+directly. For held-out episodes whose true probability is about 0.1%, Platt
+scaling reports `{python} f"{platt_p[low].mean():.2%}"` on average, which is
+`{python} f"{platt_p[low].mean() / bent_truth[low].mean():.1f}"` times too
+high. Around 3% it reports `{python} f"{platt_p[mid].mean():.1%}"`, which is
+too low. In percentage points both errors look small. In expected loss they
+are not.
+
+## Calibration methods for the full range
+
+Platt scaling is the simplest of a family of methods. The others exist to
+follow a correction curve that bends, which is the situation here.
+
+| Method | What it is | Role in this design |
+|:-------|:-----------|:--------------------|
+| Platt scaling | A straight line in log-odds: slope and intercept | Enough when the distortion is a straight line; the first thing to try |
+| Temperature scaling | Platt scaling with the intercept fixed at zero | Not suitable: the intercept is what tracks the takeover rate |
+| Beta calibration | Platt scaling with a third parameter, for distortions that differ at the two ends | A modest step up when one line is not quite enough |
+| Spline calibration | Platt scaling with the straight line replaced by a smooth curve | The correction to serve when the distortion bends |
+| Isotonic regression | Any increasing step function, with no assumed shape | An independent check on the curve |
+| Binning | The observed rate in each band of scores | The reliability diagram itself |
+
+: The main calibration methods and their role in this design. {#tbl-methods}
+
+### Two flexible corrections
+
+**Spline calibration** keeps the form of Platt scaling and relaxes one
+assumption. The calibrated probability is
+
+$$
+p = \sigma\bigl(f(\ell) + b\bigr),
+$$
+
+where $\ell$ is the uncalibrated log-odds of the raw score, as in Platt scaling, and $f$ is a smooth
+curve built from a handful of fitted coefficients. When $f$ is a straight line
+this is Platt scaling. The fit is still a logistic regression.
+
+**Isotonic regression** assumes only that a higher score never means a lower
+probability, and fits the best increasing step function.
+
+```{python}
+#| label: bent-flexible
+from sklearn.isotonic import IsotonicRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import SplineTransformer
+
+
+KNOT_PERCENTILES = [0.5, 10, 30, 50, 70, 85, 95, 99.5]   # of the raw scores, in log-odds
+
+
+def fit_spline(x, outcome):
+    """Spline calibration: a logistic regression on a smooth curve of the log-odds."""
+    knots = np.percentile(x, KNOT_PERCENTILES).reshape(-1, 1)
+    curve = SplineTransformer(knots=knots, degree=3, extrapolation="linear", include_bias=False)
+    # A tight tolerance matters: a loosely converged fit is wrong at the rare, low-score end.
+    logistic = LogisticRegression(C=np.inf, solver="newton-cholesky", tol=1e-8, max_iter=1000)
+    return make_pipeline(curve, logistic).fit(x.reshape(-1, 1), outcome)
+
+
+bent_spline = fit_spline(bent_x[bent_fit], bent_y[bent_fit])
+bent_isotonic = IsotonicRegression(out_of_bounds="clip").fit(bent_x[bent_fit], bent_y[bent_fit])
+
+spline_p = bent_spline.predict_proba(bent_x.reshape(-1, 1))[:, 1]
+isotonic_p = bent_isotonic.predict(bent_x)
+```
+
+```{python}
+#| label: fig-bent-flexible
+#| fig-cap: "The same observed rates with all three corrections."
+show(log_odds_figure([
+    platt_curve,
+    ("isotonic regression", COLORS[2], bent_isotonic.predict),
+    ("spline calibration", COLORS[1], lambda x: bent_spline.predict_proba(x.reshape(-1, 1))[:, 1]),
+]))
+```
+
+Both flexible corrections follow the observed rates through the bend.
+@tbl-bands checks them on held-out episodes, grouped by true probability so
+that each group corresponds to a range of amounts in @tbl-break-even.
+
+```{python}
+#| label: bent-bands
+#| include: false
+band_edges = [0, 0.001, 0.01, 0.1, 1.0]
+bands = (
+    pd.DataFrame({
+        "band": pd.cut(bent_truth[bent_check], band_edges, labels=False),
+        "observed": bent_y[bent_check],
+        "platt": platt_p[bent_check],
+        "spline": spline_p[bent_check],
+        "isotonic": isotonic_p[bent_check],
+    })
+    .groupby("band")
+    .sum()
+)
+
+
+def band_cell(row, column):
+    return f"{bands.loc[row, column]:,.0f}"
+```
+
+| True probability | Observed | Platt | Spline | Isotonic |
+|:-----------------|---------:|--------------:|-------------------:|--------------------:|
+| Below 0.1%       | `{python} band_cell(0, "observed")` | `{python} band_cell(0, "platt")` | `{python} band_cell(0, "spline")` | `{python} band_cell(0, "isotonic")` |
+| 0.1% to 1%       | `{python} band_cell(1, "observed")` | `{python} band_cell(1, "platt")` | `{python} band_cell(1, "spline")` | `{python} band_cell(1, "isotonic")` |
+| 1% to 10%        | `{python} band_cell(2, "observed")` | `{python} band_cell(2, "platt")` | `{python} band_cell(2, "spline")` | `{python} band_cell(2, "isotonic")` |
+| Above 10%        | `{python} band_cell(3, "observed")` | `{python} band_cell(3, "platt")` | `{python} band_cell(3, "spline")` | `{python} band_cell(3, "isotonic")` |
+
+: Takeovers observed on held-out episodes, and the number each correction expects (the sum of its probabilities). {#tbl-bands}
+
+### What the difference costs
+
+The decision engines team's measure is money, so the corrections are compared
+on the decisions they produce. Each held-out episode is interrupted when the
+probability it is given exceeds the break-even for its amount. An interrupted
+genuine customer costs \$`{python} f"{COST:.0f}"`; an interrupted takeover is
+stopped; a takeover that is not interrupted costs its amount. Costs are
+averaged using the true probabilities, which the simulation knows, so that the
+comparison does not depend on which few large takeovers happened to occur.
+
+```{python}
+#| label: bent-cost
+def decision_cost(p, truth, amounts):
+    """Expected dollars per 1,000 episodes, and the share of episodes interrupted."""
+    interrupt = p > break_even(amounts)
+    cost = np.where(interrupt, (1 - truth) * COST, truth * amounts)
+    return 1000 * cost.mean(), interrupt.mean()
+
+
+costs = {
+    name: decision_cost(p[bent_check], bent_truth[bent_check], amount[bent_check])
+    for name, p in [("truth", bent_truth), ("raw", bent_score), ("platt", platt_p),
+                    ("spline", spline_p), ("isotonic", isotonic_p)]
+}
+```
+
+```{python}
+#| label: bent-cost-cells
+#| include: false
+def cost_row(name):
+    total, share = costs[name]
+    return f"{total:,.0f}", f"{total - costs['truth'][0]:,.0f}", f"{share:.1%}"
+```
+
+| Probabilities from | Cost per 1,000 episodes (\$) | Above the true probabilities (\$) | Episodes interrupted |
+|:-------------------|-----------------------------:|----------------------------------:|---------------------:|
+| The true probabilities | `{python} cost_row("truth")[0]` | `{python} cost_row("truth")[1]` | `{python} cost_row("truth")[2]` |
+| Spline calibration     | `{python} cost_row("spline")[0]` | `{python} cost_row("spline")[1]` | `{python} cost_row("spline")[2]` |
+| Isotonic regression    | `{python} cost_row("isotonic")[0]` | `{python} cost_row("isotonic")[1]` | `{python} cost_row("isotonic")[2]` |
+| Platt scaling          | `{python} cost_row("platt")[0]` | `{python} cost_row("platt")[1]` | `{python} cost_row("platt")[2]` |
+| The raw score          | `{python} cost_row("raw")[0]` | `{python} cost_row("raw")[1]` | `{python} cost_row("raw")[2]` |
+
+: Cost of the decisions each set of probabilities produces, on held-out episodes. The first row cannot be achieved in practice; it is the floor. {#tbl-cost}
+
+In @tbl-cost the two flexible corrections come close to the floor. Platt
+scaling does no better than the raw score. It repairs the total and the high
+probabilities, as @tbl-bands shows, but it overstates the low probabilities at
+which the large amounts are decided, where this black box happened to be
+accurate already. It interrupts noticeably more customers than it should.
+
+### Which one to serve
+
+The spline correction is the better thing to put in the parameter store.
+
+- It is a short list of numbers that can be read, versioned and audited, like
+  the two numbers of Platt scaling.
+- It is smooth, so two nearly identical scores never receive very different
+  probabilities. The steps of isotonic regression can do that, and at the ends
+  of the range they rest on very few episodes.
+- It has an intercept $b$ separate from its shape $f$. That matters for the
+  next section: the shape can be shared and kept, while the intercept is
+  refitted.
+
+Isotonic regression keeps the role of an independent check. If the two
+disagree somewhere, the spline has too few coefficients there or the data is
+too thin.
+
+```{python}
+#| label: spline-entry
+import json
+
+curve_step, logistic_step = bent_spline.steps[0][1], bent_spline.steps[1][1]
+print(json.dumps(
+    {
+        "calibrator_version": "2026-12",
+        "fitted_on_model": MODEL_VERSION,
+        "method": "spline",
+        "knots_log_odds": [round(float(k), 2) for k in curve_step.bsplines_[0].t[3:-3]],
+        "coefficients": [round(float(c), 3) for c in logistic_step.coef_[0]],
+        "intercept": round(float(logistic_step.intercept_[0]), 4),
+    },
+    indent=2,
+))
+```
+
+## How much data does a channel need?
+
+A curve fitted over the whole range needs takeovers at every level of score,
+including the low scores where they are rarest. One channel on its own may not
+have enough. The form of the spline correction suggests a way round this: take
+the shape $f$ from a fit on all the data, and fit only the intercept $b$ on
+the channel.
+
+The experiment below builds a channel whose takeover odds are a third of the
+overall figure at every score, and repeatedly draws samples of a given size
+from it. Each sample is used in three ways:
+
+- **spline alone**: a full spline correction fitted on the sample;
+- **isotonic alone**: isotonic regression fitted on the sample;
+- **shared shape, own level**: the shape from the full-range fit above, with
+  only the intercept fitted on the sample.
+
+Each is scored as in @tbl-cost, by the cost of its decisions above the cost
+achieved with the true probabilities.
+
+```{python}
+#| label: channel-experiment
+from scipy.optimize import brentq
+
+ODDS_FACTOR = 1 / 3
+sampler = np.random.default_rng(2)
+
+# Dropping two takeovers in three divides the odds by three at every score.
+in_channel = (bent_y == 0) | (sampler.random(n_bent) < ODDS_FACTOR)
+pool = np.flatnonzero(bent_fit & in_channel)
+held = np.flatnonzero(bent_check & in_channel)
+
+held_truth, held_amount = expit(bent_log_odds[held] + np.log(ODDS_FACTOR)), amount[held]
+held_shape = bent_spline.decision_function(bent_x[held].reshape(-1, 1))
+floor = decision_cost(held_truth, held_truth, held_amount)[0]
+
+
+def excess(p):
+    return decision_cost(p, held_truth, held_amount)[0] - floor
+
+
+unadjusted = excess(expit(held_shape))
+
+sizes, repeats = [5_000, 20_000, 50_000, 200_000], 40
+results = {}
+for size in sizes:
+    runs = {"spline": [], "isotonic": [], "level": []}
+    levels, takeovers = [], []
+    for _ in range(repeats):
+        pick = sampler.choice(pool, size, replace=False)
+        x, outcome = bent_x[pick], bent_y[pick]
+        takeovers.append(outcome.sum())
+
+        runs["spline"].append(excess(fit_spline(x, outcome).predict_proba(bent_x[held].reshape(-1, 1))[:, 1]))
+        runs["isotonic"].append(
+            excess(IsotonicRegression(out_of_bounds="clip").fit(x, outcome).predict(bent_x[held]))
+        )
+
+        # Own level: the intercept shift that makes expected takeovers match the sample's.
+        shape = bent_spline.decision_function(x.reshape(-1, 1))
+        shift = brentq(lambda b: expit(shape + b).sum() - outcome.sum(), -20, 20)
+        runs["level"].append(excess(expit(held_shape + shift)))
+        levels.append(np.exp(shift))
+    results[size] = {
+        "excess": {k: np.mean(v) for k, v in runs.items()},
+        "takeovers": np.mean(takeovers),
+        "level": np.percentile(levels, [2.5, 97.5]),
+    }
+```
+
+```{python}
+#| label: fig-channel
+#| fig-cap: "Excess cost of three corrections fitted on one channel, by the number of episodes used."
+labels = {"spline": "spline alone", "isotonic": "isotonic alone", "level": "shared shape, own level"}
+
+fig = go.Figure()
+for colour, key in zip([COLORS[1], COLORS[2], COLORS[0]], labels):
+    fig.add_scatter(x=sizes, y=[results[n]["excess"][key] for n in sizes],
+                    mode="lines+markers", name=labels[key],
+                    line={"color": colour, "width": 2}, marker={"size": 9})
+fig.update_layout(
+    xaxis={"title": "episodes used for the fit", "type": "log", "tickvals": sizes,
+           "ticktext": [f"{n:,}" for n in sizes]},
+    yaxis={"title": "cost above the true probabilities ($ per 1,000 episodes)",
+           "rangemode": "tozero"},
+)
+show(fig)
+```
+
+@fig-channel shows three things.
+
+- **Doing nothing is the most expensive option.** Applying the full-range
+  correction to this channel without adjustment costs
+  \$`{python} f"{unadjusted:,.0f}"` per 1,000 episodes above the floor, more
+  than any of the fitted corrections at any sample size.
+- **A flexible correction fitted on little data is poor.** With
+  `{python} f"{sizes[0]:,}"` episodes, containing about
+  `{python} f"{results[sizes[0]]['takeovers']:.0f}"` takeovers, the spline
+  fitted alone costs \$`{python} f"{results[sizes[0]]['excess']['spline']:,.0f}"`
+  above the floor and isotonic regression
+  \$`{python} f"{results[sizes[0]]['excess']['isotonic']:,.0f}"`.
+- **Fitting only the level is the cheapest at every size tried.** With the same
+  `{python} f"{sizes[0]:,}"` episodes it costs
+  \$`{python} f"{results[sizes[0]]['excess']['level']:,.0f}"`. One number can
+  be estimated from a few dozen takeovers; a whole curve cannot.
+
+### How sure is the level?
+
+The decision engine compares a calibrated probability with a break-even
+probability, and a fitted correction never states its own precision. The same
+experiment supplies it. The true level of this channel is
+`{python} f"{ODDS_FACTOR:.2f}"` times the overall odds; the table gives the
+spread of the fitted value.
+
+| Episodes used | Takeovers among them | Fitted level, 95% of fits |
+|--------------:|---------------------:|:-------------------------:|
+| `{python} f"{sizes[0]:,}"` | `{python} f"{results[sizes[0]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[0]]['level'][0]:.2f} to {results[sizes[0]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[1]:,}"` | `{python} f"{results[sizes[1]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[1]]['level'][0]:.2f} to {results[sizes[1]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[2]:,}"` | `{python} f"{results[sizes[2]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[2]]['level'][0]:.2f} to {results[sizes[2]]['level'][1]:.2f}"` |
+| `{python} f"{sizes[3]:,}"` | `{python} f"{results[sizes[3]]['takeovers']:,.0f}"` | `{python} f"{results[sizes[3]]['level'][0]:.2f} to {results[sizes[3]]['level'][1]:.2f}"` |
+
+: Spread of the fitted level of the channel across repeated samples. {#tbl-level}
+
+Three points follow from @tbl-level.
+
+- **Precision is set by the number of takeovers, not the number of episodes.**
+  The relative error of the level shrinks roughly as one over the square root
+  of the number of takeovers: about 100 takeovers give it to within 20%, and
+  about 400 to within 10%.
+- **The error is the same in relative terms at every score.** An error in the
+  level multiplies the odds everywhere by the same factor. A level known to
+  within 20% therefore means that an episode close to its break-even, at any
+  amount, cannot be confidently placed on one side or the other.
+- **The interval belongs in the parameter store.** Published with each entry,
+  it tells the decision engine how much weight a probability can bear.
+
+In production the interval is obtained by refitting on resampled copies of the
+calibration data, since fresh samples are not available.
+
+### When the shape must be refitted too
+
+Sharing the shape assumes the channel differs from the rest only in level.
+That is exactly true in this experiment, by construction, and it will not be
+exactly true in practice. Where a channel has enough takeovers across the
+range, a spline fitted on that channel alone is the check: if it departs from
+the shared shape by more than its own uncertainty, the channel needs its own
+curve.

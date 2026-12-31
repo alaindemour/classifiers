@@ -31,7 +31,7 @@ emitting independent scalar scores.
 How far calibration has to depart from the point-in-time setup depends on
 design choices—such as *which* tokens emit a score and *how* the binary target
 is defined—rather than fixed laws of the architecture. Before making those
-choices, it helps to separate four structural differences a continuous
+choices, it helps to separate three structural differences a continuous
 transformer introduces and the specific calibration challenge each one brings:
 
 1. **From a single snapshot to an evolving stream of tokens (where scores *can*
@@ -40,65 +40,62 @@ transformer introduces and the specific calibration challenge each one brings:
    heterogeneous events—logins, page views, profile edits, advisor calls,
    payment requests—updating its hidden context at every token. A
    classification head *can* therefore emit a score after every incoming token,
-   only at selected milestone ("landmark") tokens, or on demand when queried.
-   - *Challenge — correlated rows and shifting context:* One customer journey
-     can now generate dozens of strongly correlated scores rather than one
-     independent row, so naive pooling lets long passive browsing sessions
-     swamp short takeovers and overstates statistical confidence. At the same
-     time, because accumulated context grows along the stream (and across event
-     types and channels), the same uncalibrated score need not correspond to the same
+   only at selected milestone tokens ("landmark events"), or on demand when queried.
+   - *Challenge — journey-length weighting, passive-token dominance, and
+     shifting context:* Dumping every emitted score into one flat calibration
+     table weights each journey by its token count—giving a 60-click genuine
+     browsing session fifteen times the weight of a 4-event takeover at the
+     same score—and spends 95% of the fit on passive navigation tokens where no
+     decision is ever taken, systematically skewing Platt's $(a, b)$ towards
+     passive browsing (while treating 60 correlated tokens from one person as 60
+     independent journeys overstates statistical certainty). At the same time,
+     because accumulated context grows along the stream (and across event types
+     and channels), the same uncalibrated score need not correspond to the same
      realised fraud rate early versus late in a journey.
 
-2. **From a single-checkpoint label to a uniform target across an open-ended
-   stream (what $Y = 1$ means at token $t$).** A point-in-time model is anchored
-   to one specific event type—a login model always predicts takeover following a
-   login, and a pre-payment model always scores the payment in front of it. A
-   continuous transformer reads an open-ended stream across sessions, pauses,
-   and channels with no natural start or end, and its single classification head
-   must emit comparable probabilities across very different events (a login, a
-   profile edit, a card-detail view, an advisor call, a wire request).
-   - *Challenge — cross-stage target consistency and off-policy sequence shift:*
-     First, one target definition—whether a bounded episode label, a rolling
-     forward window $(t,\, t + \Delta]$, or a per-step hazard—has to give a
-     score of `0.05` the *same* operational meaning at an early profile edit as
-     hours later at a transfer. Second, because login methods and step-up
-     challenges live inside the event stream that the transformer keeps reading,
-     the policy engine writes tokens directly into the model's future context
-     window: deploying a new policy (say, challenging an early event that legacy
-     rules never challenged) creates `(context + passed step-up)` token
-     sequences at later events that had little or no historical support in the
-     brownfield logs used to train and calibrate the model.
+2. **From a single-checkpoint label to defining $Y = 1$ on an open-ended
+   stream.** A point-in-time model scores one fixed event type whose labelled
+   unit is obvious—a pre-payment model labels whether *that payment* was an ATO,
+   and a login model labels whether *that login* led to one. A continuous
+   transformer reads an open-ended timeline across sessions, pauses, and
+   channels with no natural start or end; its classification head only owes an
+   **uncalibrated score that ranks well** at each evaluated event, while **the
+   calibrator** is what turns those scores into comparable probabilities across
+   logins, profile edits, card-detail views, advisor calls, and payments.
+   - *Challenge — choosing a consistent target window for calibration:* Fitting
+     any calibrator requires pairing each evaluated event at time $t$ with a
+     binary ground-truth outcome $Y \in \{0, 1\}$. Without natural boundaries on
+     the stream, you must choose one consistent labelling rule—for example:
+     - **a classic digital login session** (from login to logout or timeout—the
+       common brownfield unit, though cross-channel or slow-burn attacks often
+       span beyond one web or app session);
+     - **a broader bounded episode** (stitching activity across channels and
+       pauses);
+     - **a rolling forward lookahead window $(t,\, t + \Delta]$** (*"does a
+       confirmed takeover occur on this account within the next $\Delta$
+       hours?"*); or
+     - **a per-step hazard** (borrowed from survival analysis: *"given that no
+       takeover has materialised up to step $t - 1$, what is the probability it
+       crystallises right at step $t$?"*—clean to label step by step, though
+       getting total risk over an upcoming window requires chaining steps
+       together).
+     Whichever rule you pick defines what the calibrated probability actually
+     means and shapes the empirical takeover rates the calibrator fits to.
 
-3. **From a one-shot check to sequential monitoring along a trajectory (how
-   policies act on the stream).** Once risk can be evaluated at multiple points
-   in a journey, a policy engine is no longer restricted to one fixed gate—it
-   can watch the trajectory unfold and intervene the first time expected loss
-   crosses a break-even bar.
-   - *Challenge — repeated testing and first-crossing bias:* Even if scores are
-     well calibrated at individual points sampled at random, repeatedly testing
-     an oscillating trajectory against a threshold performs sequential multiple
-     testing. Acting at the *first crossing* selects moments when upward noise
-     helped push the score over the bar—inflating episode-level false alarms
-     and overstating risk at the trigger moment unless trajectory volatility
-     and post-step-up state are accounted for.
+3. **From static input rows to policy feedback inside the token stream.** In a
+   single-checkpoint model, changing a decision threshold tomorrow does not
+   alter the feature rows arriving at the model. In a continuous transformer,
+   login methods and step-up challenges live inside the event stream that the
+   transformer keeps reading at later events—so the policy engine writes tokens
+   directly into the model's future context window.
+   - *Challenge — off-policy sequence shift:* Deploying a new policy (for
+     example, wiring a step-up challenge onto an early event that legacy rules
+     never challenged) creates `(context + passed step-up)` token sequences at
+     later events that had little or no historical support in the brownfield
+     logs used to train and calibrate the model, requiring post-step-up
+     calibration to be re-checked when policies move.
 
-4. **From an arbitrary score scale to deep-network training and replay
-   dynamics.** A transformer classification head is typically a linear layer
-   trained with log loss, which—especially on pre-trained sequence
-   representations—starts out closer to true probabilities on its training
-   distribution than an arbitrary ranker. Yet deep-learning pipelines routinely
-   modify training objectives and regularisation across millions of parameters.
-   - *Challenge — tail distortion and historical sequence replay:* Common
-     deep-learning defaults such as label smoothing or focal loss distort the
-     sub-$1\%$ probability tail where high-dollar fraud decisions live;
-     fine-tuning over-confidence, class downsampling, and shifting attack waves
-     still pull the head's pre-sigmoid uncalibrated log-odds (often called
-     *logits* in deep-learning frameworks) off scale; and fitting calibrators
-     for a new model
-     version requires replaying historical event sequences through the
-     transformer before launch rather than scoring a flat feature table.
-
-How tractable these four challenges are in practice depends on which options we
+How tractable these three challenges are in practice depends on which options we
 pick. As the next sections set out, in consumer banking and retail fintech we
 do not need to score and calibrate every passive click: anchoring
 classification and calibration on **landmark events** turns out to be both a
@@ -106,9 +103,10 @@ natural fit for the domain and a clean, practical MVP.
 
 ### Choosing an MVP: anchoring on landmark events
 
-In consumer fintech and retail banking, the events that actually matter for
-account takeover risk can be enumerated ahead of time from domain state—independently
-of whether today's UX already has a step-up prompt wired at that screen.
+In consumer fintech and retail banking, the semantic events that actually
+matter for account takeover risk can be enumerated ahead of time from domain
+state—independently of how the visible customer journey is laid out or whether
+today's CX already has a step-up prompt wired into that flow.
 
 The causal transformer still **ingests every raw token** in the customer's
 stream (page views, scrolls, pauses, failed taps, channel switches) to update
@@ -131,30 +129,31 @@ well-defined event types across four domain categories:
   only exists for transactions that survived upstream controls).
 
 Separating *context ingestion* (all tokens) from *calibrated scoring* (landmark
-tokens) simplifies the problem immediately:
+events) simplifies the problem immediately:
 
-- **Passive UI chatter disappears from calibration and alerting.** Roughly 90%
-  or more of clickstream tokens are passive navigation where no product would
-  interrupt a customer anyway. Dropping them stops 100-click browsing sessions
-  from swamping 3-event attacks and cuts trajectory oscillation dramatically.
-- **Calibration data accumulates ahead of UX rollout.** Logging calibrated
-  probabilities at *all* domain landmarks—even those not yet wired for
-  step-up—lets Product rank unguarded mutations by expected loss
-  ($\sum \hat{p}\cdot L$) and ship new step-up UX with calibrated thresholds
-  ready on day one.
-- **Landmark category replaces raw token index.** An uncalibrated score of 0.9
-  at token 3 versus token 30 need not mean the same takeover rate—not because
-  the integer 30 is special (30 balance refreshes mean something very different
-  from 30 profile edits), but because context differs across **landmark
-  families** and **channels**. Instead of fitting a curve over raw token count,
-  we start with Platt scaling on the transformer's pre-sigmoid uncalibrated
-  log-odds $\ell$,
-  $$
-  p = \sigma\bigl(a\,\ell + b_{c, k}\bigr),
-  $$
-  checking reliability across channels $c$ and landmark families $k$ (and
-  upgrading $a\,\ell$ to a smooth spline $f(\ell)$ only if log-odds reliability
-  visibly bends).
+- **Passive UI chatter disappears from calibration.** Roughly 90% or more of
+  clickstream tokens are passive navigation where no product would interrupt a
+  customer anyway. Dropping them stops 100-click browsing sessions from
+  swamping 3-event attacks in the calibration fit.
+- **Calibration stays decoupled from CX design or redesign.** Because
+  calibration is computed on semantic domain events (such as initiating a payee
+  addition or requesting a phone-number change) rather than specific UI screens,
+  it stays largely independent of the visible customer journey. Line of Business
+  (LOB) CX teams can frequently adjust flows through CX design or redesign
+  without forcing changes to the underlying ATO model or its calibration. At the
+  same time, logging calibrated probabilities at *all* domain landmark
+  events—even where current CX does not yet support an interruption—lets the
+  Product Strategy Team rank unguarded actions by expected loss
+  ($\sum \hat{p}\cdot L$) and prioritise future CX design or redesign with
+  calibrated thresholds ready on day one.
+- **Calibration reduces back to simple Platt scaling on a few groups.** Because
+  we no longer score arbitrary token positions $1, 2, \dots, 80$, we do not need
+  a continuous time-varying calibration model. Restricting scoring to a small
+  set of landmark events lets us reuse the exact two-parameter Platt scaling
+  from the [previous notebook](03-calibration-platt.qmd), partitioned into a
+  handful of calibration groups—starting per channel, and splitting further
+  across the four landmark-event families *only* where reliability checks show
+  their statistical behaviour differs.
 
 ### Handling step-ups without confounding the stream
 
@@ -172,8 +171,8 @@ legacy trigger reasons couples the model to old rules that will shift whenever
 policies change.
 
 For the MVP, we therefore keep policy triggers and step-up outcomes **out** of
-the transformer's context window—so its calibrated output at any landmark $t$
-represents pure behavioral log-odds $\ell_{\text{behav}}(C_t)$—and handle
+the transformer's context window—so its calibrated output at any landmark event
+$t$ represents pure behavioral log-odds $\ell_{\text{behav}}(C_t)$—and handle
 passed step-ups in the Decision Engine via **persistent session-state Bayesian
 updating**:
 
@@ -183,32 +182,35 @@ $$
 \Delta_m = \ln\frac{P(\text{pass } m \mid Y = 1)}{P(\text{pass } m \mid Y = 0)} < 0.
 $$
 
-If $\Delta_m$ were applied only once at the landmark $k$ that triggered the
-challenge and then discarded, the transformer—having no memory of the passed
+If $\Delta_m$ were applied only once at the landmark event $k$ that triggered
+the challenge and then discarded, the transformer—having no memory of the passed
 challenge in its window—would jump right back up to high risk thirty seconds
-later at landmark $t > k$ (`initiate_transfer`) and re-challenge the customer.
-By Bayes' rule, $\Delta_m$ is a **persistent session credit** carried forward
-across subsequent landmarks in the active session, governed by four rules:
+later at landmark event $t > k$ (`initiate_transfer`) and re-challenge the
+customer. By Bayes' rule, $\Delta_m$ is a **persistent session credit** carried
+forward across subsequent landmark events in the active session, governed by
+four rules:
 
 1. **Deduplicate per factor family.** Passing a second SMS OTP two minutes
    after passing a first adds almost no new identity evidence; store the
    strongest passed credit per independent factor family rather than summing
    repeats of the same factor.
 2. **Invalidate on provenance breaks and decay across idle gaps.** Zero out a
-   factor's credit if a provenance-breaking landmark occurs (such as a phone or
-   device change, or a mid-session network/device switch), and decay
+   factor's credit if a provenance-breaking landmark event occurs (such as a
+   phone or device change, or a mid-session network/device switch), and decay
    $w(\Delta\tau) \in [0, 1]$ across idle gaps so a morning step-up does not
    suppress scores on a hijacked session hours later.
-3. **Fit the transformer's calibrator strictly on *pre-intervention* landmarks
-   ($t \le k$).** On landmarks after a step-up, attackers unable to defeat
-   method $m$ have already dropped out of the surviving stream, lowering
-   observed takeover rates by roughly $\Delta_m$. Excluding post-step-up
-   landmarks from the $(a, b)$ fit keeps $\ell_{\text{behav}}(C_t)$ unbiased
-   and prevents double-counting $\Delta_m$ at serving time.
+3. **Fit the transformer's calibrator strictly on *pre-intervention* landmark
+   events ($t \le k$).** On landmark events after a step-up, attackers unable
+   to defeat method $m$ have already dropped out of the surviving stream,
+   lowering observed takeover rates by roughly $\Delta_m$. Excluding
+   post-step-up landmark events from the $(a, b)$ fit keeps
+   $\ell_{\text{behav}}(C_t)$ unbiased and prevents double-counting $\Delta_m$
+   at serving time.
 4. **Audit post-step-up reliability separately.** Compare
    $\sigma\bigl(\ell_{\text{post}}(t)\bigr)$ against realised takeover rates on
-   held-out post-step-up landmarks to verify that analytical $\Delta_m$ values
-   and decay windows are neither over- nor under-crediting passed challenges.
+   held-out post-step-up landmark events to verify that analytical $\Delta_m$
+   values and decay windows are neither over- nor under-crediting passed
+   challenges.
 
 ### The design decisions
 
@@ -219,57 +221,44 @@ it.
 | Decision | Why it arises | MVP choice |
 |:---------|:--------------|:-----------|
 | Which tokens are scored and calibrated | Scoring every passive click lets long browsing sessions swamp fits and inflates trajectory noise | Ingest all tokens causally; score, log, and calibrate only on the **landmark-event catalog** (10–25 state, exposure, auth, and payment initiation types) |
-| What one row of calibration data is | Multiple landmarks within one journey are correlated | One pre-intervention landmark drawn at random per journey (or cluster-weighted by journey) |
-| What outcome $Y = 1$ represents at landmark $t$ | Cross-channel timelines lack clean session walls, and short windows mislabel early reconnaissance | Rolling account-level forward horizon $(t,\, t + \Delta]$ wide enough to cover reconnaissance-to-cashout (e.g. 24–72h), counting confirmed challenge failures as $Y = 1$ |
-| What inputs enter the calibrator | Uncalibrated score scale can vary by channel and landmark stage | Pre-sigmoid uncalibrated log-odds $\ell$, with Platt slope $a$ and per-channel / per-landmark-family intercept $b_{c,k}$ where reliability checks show a gap |
-| How step-up outcomes are handled | Putting historical step-up tokens in the transformer confounds policy with risk; one-shot updates bounce back at the next landmark | Keep step-up tokens out of the transformer; carry persistent Bayesian log-odds credit $w(\Delta\tau)\,\Delta_m$ in Decision Engine session state |
-| How sequential first-crossing bias is controlled | Repeatedly testing multiple landmarks along a journey favours upward score noise | Replay full landmark trajectories; check calibration at first crossing and enforce active session step-up credit / refractory cooling |
-| Which calibrator applies across channel switches | A journey can move from mobile app to web to advisor call | The channel and landmark family of the current landmark event |
+| What one row of calibration data is | Multiple landmark events within one journey are correlated | One pre-intervention landmark event drawn at random per journey (or cluster-weighted by journey) |
+| What outcome $Y = 1$ represents at landmark event $t$ | Cross-channel timelines lack clean session walls, and short windows mislabel early reconnaissance | Rolling account-level forward horizon $(t,\, t + \Delta]$ wide enough to cover reconnaissance-to-cashout (e.g. 24–72h), counting confirmed challenge failures as $Y = 1$ |
+| What inputs enter the calibrator | Uncalibrated score scale can vary by channel and landmark-event stage | Pre-sigmoid uncalibrated log-odds $\ell$ (often called *logits* in deep-learning frameworks), using per-channel Platt scaling and splitting by landmark-event family only where reliability checks show a gap |
+| How step-up outcomes are handled | Putting historical step-up tokens in the transformer confounds policy with risk; one-shot updates bounce back at the next landmark event | Keep step-up tokens out of the transformer; carry persistent Bayesian log-odds credit $w(\Delta\tau)\,\Delta_m$ in Decision Engine session state |
+| Which calibrator applies across channel switches | A journey can move from mobile app to web to advisor call | The channel and landmark-event family of the current landmark event |
 
-: Design decisions: what is calibrated in the landmark MVP. {#tbl-transformer-decisions}
+: Design decisions: what is calibrated in the landmark-event MVP. {#tbl-transformer-decisions}
 
 | Decision | Why it arises | MVP choice |
 |:---------|:--------------|:-----------|
-| What is logged in production | Unguarded landmarks need historical scores before UX step-ups are wired | Every landmark evaluation—even where UX cannot yet interrupt—with journey ID, landmark type, timestamp, channel, uncalibrated log-odds, active step-up credit, and model/calibrator versions |
-| What happens to landmarks after an intervention | Post-step-up traffic has already filtered out naive attackers | Excluded from the transformer's behavioral calibration fit; used as a separate validation set for $\sigma(\ell_{\text{post}})$ |
-| How a new transformer version gets calibrators | It has no live production scores yet | Replay recent historical token streams through the new transformer and extract uncalibrated log-odds at pre-intervention landmarks before launch |
-| What the training loss and sampling are | Deep-learning defaults can wreck the sub-$1\%$ probability tail | Binary log loss masked to landmark positions; downsampling rate documented; no label smoothing, focal loss, or pure zero-intercept temperature scaling |
-| How calibration is monitored | Drift can appear on one channel or landmark family first | Expected versus observed takeovers by channel, landmark family, and pre- versus post-step-up state, plus trajectory-level alarm precision |
+| What is logged in production | Unguarded landmark events need historical scores ahead of CX design or redesign | Every landmark-event evaluation—even where current CX cannot yet interrupt—with journey ID, landmark-event type, timestamp, channel, uncalibrated log-odds, active step-up credit, and model/calibrator versions |
+| What happens to landmark events after an intervention | Post-step-up traffic has already filtered out naive attackers | Excluded from the transformer's behavioral calibration fit; used as a separate validation set for $\sigma(\ell_{\text{post}})$ |
+| How a new transformer version gets calibrators | It has no live production scores yet | Replay recent historical token streams through the new transformer and extract uncalibrated log-odds at pre-intervention landmark events before launch |
+| What the training loss and sampling are | Deep-learning defaults can wreck the sub-$1\%$ probability tail | Binary log loss masked to landmark-event positions; downsampling rate documented; no label smoothing, focal loss, or pure zero-intercept temperature scaling |
+| How calibration is monitored | Drift can appear on one channel or landmark-event family first | Expected versus observed takeovers by channel, landmark-event family, and pre- versus post-step-up state |
 
 : Design decisions: what has to be in place around the model. {#tbl-transformer-support}
-
-### Rules that depend on the path
-
-One row of @tbl-transformer-decisions still deserves care even after passive
-clicks are removed. A journey with six or eight landmarks gives the policy
-multiple opportunities to cross a break-even threshold. Because the calibrated
-score is right on average *at a landmark*, selecting the *first landmark that
-crosses a threshold* still tilts slightly towards upward trajectory noise.
-Restricting evaluation to landmarks—and carrying persistent Bayesian credit
-$w(\Delta\tau)\,\Delta_m$ once a step-up passes—eliminates most repeat-alarm
-chatter, while replaying full landmark trajectories on held-out histories
-measures any remaining first-crossing gap directly.
 
 ### What this costs in data and computation
 
 The calibration fit itself remains a lightweight logistic regression on a
-compact table: one pre-intervention landmark per journey, keeping all confirmed
-takeovers and a documented sample of genuine journeys (with the intercept
-offset for the sampling rate).
+compact table: one pre-intervention landmark event per journey, keeping all
+confirmed takeovers and a documented sample of genuine journeys (with the
+intercept offset for the sampling rate).
 
-The engineering costs sit in three places—all smaller under the landmark MVP
-than under every-token scoring:
+The engineering costs sit in three places—all smaller under the landmark-event
+MVP than under every-token scoring:
 
-- **Logging.** One compact row per *landmark* (rather than every click):
-  identifiers, landmark type, timestamp, channel, uncalibrated log-odds, active
-  step-up credit, and versions.
+- **Logging.** One compact row per *landmark event* (rather than every click):
+  identifiers, landmark-event type, timestamp, channel, uncalibrated log-odds,
+  active step-up credit, and versions.
 - **Joining uncalibrated log-odds to matured outcomes.** A routine offline batch
-  job joining pre-intervention landmarks to rolling-horizon ATO outcomes and
-  confirmed challenge failures.
+  job joining pre-intervention landmark events to rolling-horizon ATO outcomes
+  and confirmed challenge failures.
 - **Replaying history for a new transformer release.** Still the heaviest batch
   step—because the transformer must process the full causal token stream to
   build its hidden state—though uncalibrated log-odds only need to be emitted
-  and stored at landmark positions.
+  and stored at landmark-event positions.
 
 None of this uses the transformer's training set: fitting calibration on
 journeys the network trained on would bake its in-sample over-confidence straight
@@ -279,19 +268,21 @@ into production probabilities.
 
 | Decision | Owner |
 |:---------|:------|
-| Landmark-masked log loss, sampling, and regularisation | Training team |
+| Landmark-event-masked log loss, sampling, and regularisation | Training team |
 | Replaying recent event histories with a new model | Training team |
-| Logging every landmark's uncalibrated log-odds and active session credit | Serving platform |
-| Landmark catalog, target horizon $\Delta$, and calibration fit | Decision engines team (with Product/Risk) |
-| Persistent step-up credits $\Delta_m$, decay, and where UX intervenes | Decision engines team |
-| Checks by channel, landmark family, first crossing, and post-step-up state | Decision engines team |
+| Logging every landmark event's uncalibrated log-odds and active session credit | Serving platform |
+| Landmark-event catalog, target horizon $\Delta$, and calibration fit | Decision engines team (with Product Strategy Team) |
+| Cost of fraud/friction, which step-up to use, and where CX intervenes | Product Strategy Team (with Decision engines team and LOB CX teams) |
+| Persistent step-up credits $\Delta_m$ and decay in session state | Decision engines team |
+| Checks by channel, landmark-event family, and post-step-up state | Decision engines team |
 
 : Ownership of the decisions in @tbl-transformer-decisions and @tbl-transformer-support. {#tbl-transformer-owners}
 
 The division of work stays clean. The training team's choices keep uncalibrated
-landmark log-odds well behaved, and the decision engines team turns them into
-calibrated probabilities—combining behavioral log-odds with persistent session
-authentication state—at every landmark where the business may choose to act.
+landmark-event log-odds well behaved, and the decision engines team turns them
+into calibrated probabilities—combining behavioral log-odds with persistent
+session authentication state—at every landmark event where the Product Strategy
+Team may choose to act.
 
 ## Should calibration live inside the model?
 
@@ -313,9 +304,11 @@ team owes the other.
 
 ### The decision engines team needs probabilities
 
-The decision engines team's optimisation compares each probability with a
-break-even set by money ($p^* = \frac{c}{c + L}$, where $c$ is the cost of
-friction and abandonment and $L$ is the amount at risk). Because $L$ spans from
+Working from fraud, friction, and step-up costs defined with the Product
+Strategy Team, the decision engines team's optimisation compares each
+probability with a break-even set by money ($p^* = \frac{c}{c + L}$, where $c$
+is the cost of friction and abandonment and $L$ is the amount at risk). Because
+$L$ spans from
 small payments to large account exposures, the probability must be real and
 accurate in relative terms wherever a break-even can fall, not just near a
 single cut-off (see the [full-range and spline notes](05-calibration-full-range.qmd)
@@ -465,7 +458,7 @@ before it is published:
 | Sampling correction and training loss | Training team | The model |
 | Score version, and advance scores for new models | Training team | Handover to the decision engines team |
 | Probability over the full range, per channel | Decision engines team | Serving-time calibration step |
-| Break-even probabilities and thresholds | Decision engines team | Decision engine |
+| Fraud/friction costs, step-up selection, and break-even thresholds | Product Strategy Team and Decision engines team | Decision engine |
 | Calibration checks and monitoring | Decision engines team | Offline loop and monitoring |
 
 : Who owns what, and where it lives. {#tbl-division}
