@@ -211,6 +211,61 @@ first, split only on evidence" diagnostic used for landmark-event families:
    needed; if the post-step-up line sits parallel above or below the diagonal,
    a single post-step-up intercept offset closes the gap.
 
+### Rolling out new step-up placements and new verifiers
+
+In day-to-day CX design or redesign, the Product Strategy Team and LOB CX teams
+change how landmark events are challenged along three patterns—only the second
+and third need a temporary transition bridge before the next model retrain:
+
+1. **Replacing legacy rules at an existing landmark event with the *same*
+   step-up menu** (for example, moving international wires from legacy rules to
+   expected-value decisions across existing `SMS OTP`, `Push`, and `Call Us`
+   options). With standard reject inference already labelling suspicious
+   abandoned challenges as $Y = 1$, this works directly in steady state: at the
+   wire landmark event itself (before the wire's own step-up runs), the
+   calibrated score already estimates the pre-challenge attack rate, and on
+   later landmark events the transformer has already trained on those step-up
+   tokens (provided legacy rule inputs are visible in the stream and
+   pass-monotonicity was enforced).
+
+2. **Wiring an existing step-up onto a *previously unchallenged* landmark
+   event** (for example, adding a `Push` prompt to a shipping-address change
+   that never had a step-up in training).
+   - *Transition phase (before retraining):* Record the real step-up event in
+     raw storage for future training, **mask** that newly placed step-up token
+     out of the current transformer's live inference window (keeping the
+     behavioral sequence inside its original training and calibration
+     distribution), and add a persistent Bayesian log-likelihood ratio shift
+     $w(\Delta\tau)\,\Delta_m$ externally at subsequent landmark events $t > k$:
+     $$
+     \ell_{\text{post}}(t) = \ell_{\text{cal}}\bigl(C_t \setminus \{S_k\}\bigr) + w(\Delta\tau)\,\Delta_m.
+     $$
+     Because the current transformer has no memory of the masked token $S_k$,
+     recomputing this sum at each subsequent landmark event $t$ counts $S_k$
+     **only once** while keeping the transformer actively scoring any new
+     behavioral escalation after the challenge (with $w(\Delta\tau) \in [0, 1]$
+     decaying across idle gaps and resetting on session breaks so an older
+     passed challenge cannot mask a later session hijack).
+   - *Return to steady state (next retrain):* Once enough post-rollout journeys
+     and reject-inference outcomes mature, the next transformer version trains
+     on the unmasked sequences; promoting that version turns off both the
+     inference mask and the external $\Delta_m$ shift in one atomic switch.
+
+3. **Introducing a *brand-new* step-up method at an existing landmark event**
+   (for example, launching a liveness-checked `Selfie` challenge that does not
+   yet exist in the current transformer's token vocabulary). The same two-phase
+   bridge applies, starting from a conservative cold-start $\Delta_{\text{selfie}}$
+   estimated from pilot/spoofing data:
+   - Where journeys previously often went unchallenged at that landmark event,
+     mask `Selfie` from live inference and add $\Delta_{\text{selfie}}$.
+   - Where `Selfie` *replaces* an existing mandatory challenge in a slice where
+     the current transformer always saw a step-up token, **alias** `Selfie` at
+     inference to the closest existing high-assurance token (such as
+     `Push_passed` or `Call_Us_passed`), apply only the small residual
+     difference ($\Delta_{\text{selfie}} - \Delta_{\text{proxy}}$), and log the
+     true `Selfie` token to storage so the next retrain learns a dedicated
+     `Selfie` embedding.
+
 ### The design decisions
 
 The two tables below summarise the resulting MVP architecture: first what the
